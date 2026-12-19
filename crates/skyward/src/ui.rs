@@ -913,7 +913,7 @@ fn kept_time_zone() -> Result<Option<String>> {
 /// and the device it is read through.
 fn log_mounted(mounted: &Opened) -> Result<()> {
     if let Some(checked) = &mounted.checked {
-        skyward_sys::kmsg(&format!("the check of {} ended with {}", mounted.mapped.display(), checked.status))?;
+        crate::bootlog::line(format!("fsck {} status={} recovery_loader={}", mounted.mapped.display(), checked.status, checked.used_loader));
         if checked.status != 0 {
             for line in checked.said.lines() {
                 skyward_sys::kmsg(line)?;

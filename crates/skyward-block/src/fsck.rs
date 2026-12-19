@@ -42,6 +42,23 @@ pub struct Checked {
     pub status: i32,
     /// What it printed.
     pub said: String,
+    pub used_loader: bool,
+}
+
+// PLK110's stock checker requests /system/bin/bootstrap/linker64, which
+// the ramdisk lacks. Retry only a failed exec, never a completed check.
+fn pre_mount(tool: &Tool, args: &[String], run: impl Fn(&Tool, &[String]) -> Result<Ran>) -> Result<(Ran, bool)> {
+    match run(tool, args) {
+        Ok(ran) => Ok((ran, false)),
+        Err(e) if tool.program == Path::new("/system/bin/fsck.f2fs")
+            && e.downcast_ref::<std::io::Error>().is_some_and(|err| err.raw_os_error() == Some(2)) => {
+            let loader = Tool { program: "/system/bin/linker64".into(), libraries: vec![tools::RECOVERY_LIB64.into()] };
+            let mut retry = vec![tools::path(&tool.program)?];
+            retry.extend_from_slice(args);
+            run(&loader, &retry).map(|ran| (ran, true)).map_err(|err| err.context(format!("{e:#}; recovery loader retry failed")))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Check `device`, which holds `filesystem`, as the phone's fs_mgr does
@@ -49,8 +66,13 @@ pub struct Checked {
 pub fn check(device: &Path, filesystem: &str) -> Result<Checked> {
     match filesystem {
         "f2fs" => {
-            let ran = tools::find(FSCK_F2FS)?.run(&arguments(&CHECK_F2FS, device)?)?;
-            Ok(Checked { status: ran.status, said: ran.said })
+            let tool = tools::find(FSCK_F2FS)?;
+            let args = arguments(&CHECK_F2FS, device)?;
+            let (ran, used_loader) = pre_mount(&tool, &args, Tool::run)?;
+            if left_by(ran.status) == Fixed::Failed {
+                bail!("fsck.f2fs on {} exited {} (recovery loader: {}): {}", device.display(), ran.status, used_loader, ran.said.chars().take(512).collect::<String>());
+            }
+            Ok(Checked { status: ran.status, said: ran.said, used_loader })
         }
         other => bail!("{} holds {other}, which the recovery does not check before writing to it", device.display()),
     }
@@ -107,6 +129,32 @@ fn arguments(options: &[&str], device: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plk110_retries_only_exec_enoent_and_preserves_arguments() {
+        let tool = Tool { program: "/system/bin/fsck.f2fs".into(), libraries: vec![] };
+        let args = arguments(&CHECK_F2FS, Path::new("/dev/block/dm-18")).unwrap();
+        let (ran, retried) = pre_mount(&tool, &args, |cmd, argv| {
+            if cmd == &tool {
+                assert_eq!(argv, args);
+                return Err(anyhow::Error::new(std::io::Error::from_raw_os_error(2)).context("run checker"));
+            }
+            assert_eq!(cmd.program, Path::new("/system/bin/linker64"));
+            assert_eq!(cmd.libraries, ["/system/lib64"]);
+            assert_eq!(argv[0], "/system/bin/fsck.f2fs");
+            assert_eq!(argv[1..], args);
+            Ok(Ran { status: 0, said: String::new() })
+        }).unwrap();
+        assert!(retried);
+        assert_eq!(ran.status, 0);
+        assert!(pre_mount(&tool, &args, |cmd, _| {
+            assert_eq!(cmd, &tool);
+            Err(std::io::Error::from_raw_os_error(13).into())
+        }).is_err());
+        let (failed, retry) = pre_mount(&tool, &args, |_, _| Ok(Ran { status: 4, said: String::new() })).unwrap();
+        assert!(!retry);
+        assert_eq!(left_by(failed.status), Fixed::Failed);
+    }
 
     #[test]
     fn f2fs_is_checked_as_the_phone_checks_it_less_the_monthly_whole_check() {
