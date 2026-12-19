@@ -1,7 +1,9 @@
 //! The phone's WLAN inside the recovery, on a thread of its own: the driver
 //! brought up, the phone's own wpa_supplicant joining networks, and an
 //! address asked for over DHCP and kept. The screen is told how things
-//! stand each time that changes.
+//! stand each time that changes, and what a network was joined with once
+//! it is joined. The first network found to reach the internet is asked
+//! the time, which the system clock is set to.
 
 use anyhow::{bail, ensure, Context, Result};
 use skyward_config::{Firmware, Wlan as Config};
@@ -9,23 +11,22 @@ use skyward_net::dhcp::{self, Kept, Lease};
 use skyward_net::http::Servers;
 use skyward_net::iface;
 use skyward_net::reach::{self, Reach};
-use skyward_net::supplicant::{self, Bss, Control, Event as Told, Saved, SavedNetwork, Security};
+use skyward_net::saved::{Saved, Secret};
+use skyward_net::sntp::{self, Sought, Time};
+use skyward_net::supplicant::{self, Bss, Control, Event as Told, Security};
 use skyward_net::wlan::{self, Joined, Link, Next, Power, Stage, Traffic, Wlan};
 use skyward_sys::worker::{self, Teller};
 use std::fs;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::fd::RawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
-
-/// The networks whose passwords are kept, and the file that holds them.
-#[path = "remembered.rs"]
-mod remembered;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The first folder the firmware loader looks in that a recovery can
 /// write.
@@ -42,11 +43,12 @@ const HOME: &str = "/skyward/run/supplicant";
 /// make its socket.
 const WIFI: u32 = 1010;
 
-/// How long the driver may take to make its interface: the chip's own
-/// processor is started first, loads its firmware from the modem partition
-/// and brings its data service up, which takes half a minute on a phone
-/// that has just been powered on.
+/// How long the driver may take to make its interface, the chip's firmware
+/// loading meanwhile.
 const INTERFACE_WAIT: Duration = Duration::from_secs(60);
+
+/// How often the interface is looked for, and asked to be taken up.
+const INTERFACE_POLL: Duration = Duration::from_millis(100);
 
 /// How long the supplicant may take to open its control socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
@@ -69,36 +71,24 @@ pub enum Command {
     On,
     Off,
     Scan,
-    /// Join this network. Whether its password is kept for a later start is
-    /// the station's own setting ([`Command::Remember`]), so that a page
-    /// that knows nothing of remembering joins exactly as it did before.
-    Join { ssid: Vec<u8>, name: String, security: Security, password: String },
+    /// The networks every scan from here on asks for by name: those that
+    /// hide their names, which no scan finds otherwise.
+    Named(Vec<Vec<u8>>),
+    /// Join a network, one `hidden` from the scans as it was joined
+    /// before among them.
+    Join { ssid: Vec<u8>, name: String, security: Security, password: String, hidden: bool },
     Leave,
-    /// Whether a network's password may be kept at all. Turning it off
-    /// takes what is kept away, as the switch that offers it promises.
-    Remember(bool),
-    /// Forget the network named `name`, with whatever was kept of it; an
-    /// empty name forgets every network kept.
-    Forget { name: String },
-    /// Whether `/metadata` can be written now.
-    ///
-    /// The settings are written through the same mount, and the page knows
-    /// when it is being written: a record is held in memory while this is
-    /// `false` and written once, on the change to `true`, so that a record
-    /// write never races a settings write or a flash that has the mount in
-    /// another state. A write that fails is not retried until the state
-    /// changes again: retrying a failing disk forever is how a WLAN thread
-    /// spends its life.
-    PersistAllowed(bool),
 }
 
 /// What comes to the thread: a command, how asking for an address went,
-/// how far the network joined reaches, or that the screen has let the
+/// how far the network joined reaches, the time the servers on the
+/// internet gave or why they gave none, or that the screen has let the
 /// thread go.
 enum Inbox {
     Command(Command),
     Address(u64, Result<Asked>),
     Reach(u64, Reach),
+    Time(Result<Time>),
     End,
 }
 
@@ -107,23 +97,29 @@ enum Asked {
     Kept(Kept),
 }
 
-/// What the thread tells the screen: how the WLAN stands, how fast data went
-/// over it in the last second, which networks the phone keeps, or how
-/// forgetting one went.
+/// What the thread tells the screen: how the WLAN stands, how fast data
+/// went over it in the last second, that the network asked for is joined,
+/// with what it was joined with, or that the system clock was set to the
+/// time a server gave.
 enum Report {
     Wlan(Wlan),
     Traffic(Traffic),
-    Saved(Vec<SavedNetwork>),
-    Forgotten(Result<String, String>),
+    Joined(Saved),
+    Clock,
 }
 
-/// What was told about the kept networks since the screen last asked. It is
-/// stashed out of the one channel [`Worker::told`] drains, so that asking for
-/// it cannot take away what that call was going to return.
+/// What the thread told since it was last asked.
 #[derive(Default)]
-struct Stashed {
-    saved: Option<Vec<SavedNetwork>>,
-    forgotten: Option<Result<String, String>>,
+pub struct Said {
+    /// How the WLAN stands now.
+    pub wlan: Option<Wlan>,
+    /// How fast data went over it in the last second.
+    pub traffic: Option<Traffic>,
+    /// The networks joined, in the order they were, each with what it was
+    /// joined with.
+    pub joined: Vec<Saved>,
+    /// Whether the system clock was set.
+    pub clock_set: bool,
 }
 
 pub struct Worker {
@@ -132,9 +128,6 @@ pub struct Worker {
     /// What the screen is told. The thread is waited for once it has been
     /// asked to end.
     worker: worker::Worker<Report>,
-    /// What the last drain of the worker's events took out of it besides
-    /// the WLAN's own state.
-    stashed: Mutex<Stashed>,
 }
 
 impl Worker {
@@ -153,64 +146,19 @@ impl Worker {
                 servers,
                 state: Wlan::default(),
                 running: None,
+                sought: Sought::default(),
+                named: Vec::new(),
+                trying: None,
                 back,
                 tell,
-                saved: remembered::load(),
-                keep: None,
-                pending: None,
-                persist_allowed: true,
-                remembering: true,
             };
             s.run(&asked);
         })?;
-        Ok(Worker { inbox, worker, stashed: Mutex::new(Stashed::default()) })
+        Ok(Worker { inbox, worker })
     }
 
     pub fn send(&self, c: Command) {
         self.inbox.tell(Inbox::Command(c));
-    }
-
-    /// Forget the network named `name`, with whatever the phone kept of it:
-    /// its password and how it is protected. An empty name forgets every
-    /// network kept, which is what the switch that turns remembering off
-    /// asks for.
-    pub fn forget(&self, name: String) {
-        self.send(Command::Forget { name });
-    }
-
-    /// Whether a network's password may be kept. `false` also takes away
-    /// what is kept, as the switch promises.
-    pub fn remember(&self, on: bool) {
-        self.send(Command::Remember(on));
-    }
-
-    /// Tell the thread whether `/metadata` can be written now. A record held
-    /// back for a busy mount is written on the change to `true`, once.
-    pub fn persist(&self, allowed: bool) {
-        self.send(Command::PersistAllowed(allowed));
-    }
-
-    /// The networks the phone keeps, if they changed since the last call.
-    ///
-    /// This reads what [`Worker::told`] stashed rather than draining the
-    /// channel itself: two drains of one channel would each take part of what
-    /// the other was going to return, and which part would depend on the
-    /// order the screen happened to ask in.
-    pub fn saved(&self) -> Option<Vec<SavedNetwork>> {
-        self.stashed().saved.take()
-    }
-
-    /// How forgetting a network went, if it ended since the last call.
-    pub fn forgotten(&self) -> Option<Result<String, String>> {
-        self.stashed().forgotten.take()
-    }
-
-    /// What was told besides the WLAN's state. A lock a panicking thread left
-    /// held says nothing was stashed, which is what the screen reads as no
-    /// news — the page is redrawn from the state it already has, so a lost
-    /// notice costs a line said out loud and never the WLAN.
-    fn stashed(&self) -> std::sync::MutexGuard<'_, Stashed> {
-        self.stashed.lock().unwrap_or_else(|held| held.into_inner())
     }
 
     /// Readable while the screen has something to be told.
@@ -218,20 +166,18 @@ impl Worker {
         self.worker.fd()
     }
 
-    /// How the WLAN stands now, and how fast data went over it in the last
-    /// second, each if told since the last call.
-    pub fn told(&self) -> (Option<Wlan>, Option<Traffic>) {
-        let (mut wlan, mut traffic) = (None, None);
-        let mut stashed = self.stashed();
+    /// What the thread told since the last call.
+    pub fn told(&self) -> Said {
+        let mut said = Said::default();
         for report in self.worker.events() {
             match report {
-                Report::Wlan(w) => wlan = Some(w),
-                Report::Traffic(t) => traffic = Some(t),
-                Report::Saved(s) => stashed.saved = Some(s),
-                Report::Forgotten(f) => stashed.forgotten = Some(f),
+                Report::Wlan(w) => said.wlan = Some(w),
+                Report::Traffic(t) => said.traffic = Some(t),
+                Report::Joined(network) => said.joined.push(network),
+                Report::Clock => said.clock_set = true,
             }
         }
-        (wlan, traffic)
+        said
     }
 }
 
@@ -259,37 +205,10 @@ struct Running {
     probed: u64,
     /// When to ask for an address again after the network gave none.
     retry_at: Option<Instant>,
-    /// When to look again for a network the supplicant joined by itself,
-    /// which is how the first start after a network was kept comes up.
-    adopt_at: Instant,
     polled_at: Instant,
     /// What had gone over the interface when last counted, while it has an
     /// address.
     counted: Option<Counted>,
-}
-
-/// A change to what is kept that could not be written because `/metadata`
-/// was in use, and what the page is told once it is.
-///
-/// The list the page draws is the record as written, never this: a network
-/// is offered as forgotten or as kept only once a write has said so, so a
-/// write that never happens is never reported as one that did.
-struct Pending {
-    /// The record to write, which is what is kept once it is written.
-    kept: Vec<Saved>,
-    /// What the page is told when it is written, where the change took a
-    /// network away. A network kept is told of by the list itself, which
-    /// gains it only then.
-    said: Option<String>,
-}
-
-/// Whether taking a network away has been written down yet.
-enum Forgetting {
-    /// The record says so now, and the page may say it too.
-    Written,
-    /// `/metadata` was in use: the change waits, and the page is told when
-    /// it is written or that it was not.
-    Held,
 }
 
 /// The interface's totals in and out, in bytes, and when they were read.
@@ -327,34 +246,22 @@ struct Station {
     servers: Servers,
     state: Wlan,
     running: Option<Running>,
-    /// What a thread asking for an address, or looking how far the
-    /// network reaches, answers to: the thread's own inbox.
+    /// Whether the system clock has been set from the network, which a
+    /// WLAN turned off and on again does not undo.
+    sought: Sought,
+    /// The networks each scan asks for by name.
+    named: Vec<Vec<u8>>,
+    /// What the network chosen is being joined with, until it is joined
+    /// and the screen is told so, or it refuses the password.
+    trying: Option<Saved>,
+    /// What a thread asking for an address, looking how far the network
+    /// reaches, or asking the time, answers to: the thread's own inbox.
     back: Teller<Inbox>,
-    /// What the thread tells the screen.
     tell: Teller<Report>,
-    /// The networks whose passwords are kept, as the record last said. This
-    /// is the copy every change is made against, so that what is offered to
-    /// forget is what the next start would join, and never the supplicant's
-    /// own running set.
-    saved: Vec<Saved>,
-    /// The network being joined whose password is to be kept once it is
-    /// actually connected. A join that fails — a wrong password, a network
-    /// out of reach — never keeps anything, which is the whole point of
-    /// waiting for the address rather than writing it as it is typed.
-    keep: Option<Saved>,
-    /// A change to the record `/metadata` was in use for: held here,
-    /// written once when it is not, and let go when that write fails so that
-    /// a failing disk is not retried forever.
-    pending: Option<Pending>,
-    /// Whether `/metadata` can be written now; the page says so each round.
-    persist_allowed: bool,
-    /// Whether a password joined is kept at all.
-    remembering: bool,
 }
 
 impl Station {
     fn run(&mut self, asked: &worker::Told<Inbox>) {
-        self.tell_saved();
         let mut told = self.state.clone();
         loop {
             let mut fds = vec![libc::pollfd { fd: asked.fd(), events: libc::POLLIN, revents: 0 }];
@@ -371,6 +278,7 @@ impl Station {
                     Inbox::Command(c) => self.command(c),
                     Inbox::Address(n, answer) => self.addressed(n, answer),
                     Inbox::Reach(n, reach) => self.reached(n, reach),
+                    Inbox::Time(answer) => self.timed(answer),
                     Inbox::End => return self.off(),
                 }
             }
@@ -387,11 +295,8 @@ impl Station {
     fn next(&self) -> Option<Instant> {
         let r = self.running.as_ref()?;
         let poll = matches!(self.state.joined, Some(Joined { stage: Stage::Connected(_), .. })).then(|| r.polled_at + POLL);
-        // A network the supplicant joined by itself is looked for until one
-        // is taken up, which a phone that keeps none never needs.
-        let adopt = (self.state.joined.is_none() && !self.saved.is_empty()).then_some(r.adopt_at);
         let count = r.lease.as_ref().map(|_| r.counted.map_or_else(Instant::now, |c| c.at + TRAFFIC));
-        [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, adopt, count].into_iter().flatten().min()
+        [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, count].into_iter().flatten().min()
     }
 
     fn command(&mut self, c: Command) {
@@ -402,222 +307,44 @@ impl Station {
                 if let Some(r) = &self.running {
                     // A scan under way answers FAIL-BUSY, and its results
                     // come all the same.
-                    if let Err(e) = r.control.ask("SCAN") {
-                        self.lost(e);
+                    match r.control.ask(&supplicant::scan_command(&self.named)) {
+                        Ok(answer) if matches!(answer.trim_end(), "OK" | "FAIL-BUSY") => {}
+                        Ok(answer) => {
+                            let _ = skyward_sys::kmsg(&format!("wpa_supplicant did not scan: {}", answer.trim_end()));
+                        }
+                        Err(e) => self.lost(e),
                     }
                 }
             }
-            Command::Join { ssid, name, security, password } => {
+            Command::Named(named) => self.named = named,
+            Command::Join { ssid, name, security, password, hidden } => {
                 self.unaddress();
-                // Kept only once the network gives an address: a password
-                // that turns out wrong is one no later start should try.
-                self.keep = self.remembering.then(|| Saved { ssid: ssid.clone(), name: name.clone(), security, password: password.clone() });
+                // One the last scan did not see may hide its name, as one
+                // added by hand may; one that hid it before still does,
+                // though a scan that asked for it by name has found it.
+                let seen = self.running.as_ref().is_some_and(|r| r.found.iter().any(|b| b.ssid == ssid));
+                let with = Saved { ssid: ssid.clone(), security, password: Secret(password), hidden: hidden || !seen };
                 let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
-                if let Err(e) = self.join(&joined, &password) {
-                    let _ = skyward_sys::kmsg(&format!("joining {} failed: {e:#}", joined.name));
-                    joined.stage = Stage::Failed;
-                    self.keep = None;
-                }
+                self.trying = match self.join(&with) {
+                    Ok(()) => Some(with),
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("joining {} failed: {e:#}", joined.name));
+                        joined.stage = Stage::Failed;
+                        None
+                    }
+                };
                 self.state.joined = Some(joined);
             }
             Command::Leave => {
                 self.unaddress();
-                self.keep = None;
                 if let Some(r) = &self.running
                     && let Err(e) = r.control.order("REMOVE_NETWORK all")
                 {
                     self.lost(e);
                 }
+                self.trying = None;
                 self.state.joined = None;
             }
-            // Forgetting is not leaving: leaving drops the network this start
-            // joined, and forgetting takes away what the phone would join by
-            // itself at the next one.
-            Command::Forget { name } => match self.forget(&name) {
-                // The record says so now, and the page may say it too.
-                Ok(Forgetting::Written) => {
-                    self.tell.tell(Report::Forgotten(Ok(name)));
-                }
-                // `/metadata` is in use: the page hears when it is written,
-                // or that it was not, and never before.
-                Ok(Forgetting::Held) => {}
-                Err(e) => {
-                    let _ = skyward_sys::kmsg(&format!("forgetting a network: {e:#}"));
-                    self.tell.tell(Report::Forgotten(Err(format!("{e:#}"))));
-                }
-            },
-            Command::Remember(on) => {
-                self.remembering = on;
-                if !on {
-                    // A password kept on the phone after the switch was
-                    // turned off is the one thing the switch promises not to
-                    // do, so what is kept goes with it.
-                    match self.forget("") {
-                        // The record holds nothing now, and the page is told.
-                        Ok(Forgetting::Written) => {
-                            self.tell.tell(Report::Forgotten(Ok(String::new())));
-                        }
-                        // Held for the mount, and said when it is written.
-                        Ok(Forgetting::Held) => {}
-                        Err(e) => {
-                            let _ = skyward_sys::kmsg(&format!("forgetting the networks kept: {e:#}"));
-                            self.tell.tell(Report::Forgotten(Err(format!("{e:#}"))));
-                        }
-                    }
-                }
-            }
-            Command::PersistAllowed(allowed) => {
-                let was = self.persist_allowed;
-                self.persist_allowed = allowed;
-                // Written only on the change to allowed, and once: the page
-                // says this every round, and a failing disk must not turn
-                // that into a loop.
-                if allowed && !was {
-                    self.flush_pending();
-                }
-            }
-        }
-    }
-
-    /// Write the change held back while `/metadata` was in use, once.
-    ///
-    /// A write that works makes it what is kept, and the page is told then,
-    /// with the network taken away where that was the change. A write that
-    /// fails is let go with its reason in the kernel log — the next change to
-    /// what is kept tries again, rather than this spinning on a disk that
-    /// will not take it — and the page is told what the record still says,
-    /// so that a forgotten network it still holds is never said to be gone.
-    fn flush_pending(&mut self) {
-        let Some(pending) = self.pending.take() else { return };
-        match remembered::save(&pending.kept) {
-            Ok(()) => {
-                self.saved = pending.kept;
-                self.tell_saved();
-                if let Some(name) = pending.said {
-                    self.tell.tell(Report::Forgotten(Ok(name)));
-                }
-            }
-            Err(e) => {
-                let _ = skyward_sys::kmsg(&format!("the networks kept were not written: {e:#}"));
-                // The record stands as it was: the list the page draws is
-                // that one, and a network it was asked to forget is said not
-                // to be rather than said to be gone.
-                self.tell_saved();
-                if pending.said.is_some() {
-                    self.tell.tell(Report::Forgotten(Err(format!("the networks kept were not written: {e:#}"))));
-                }
-            }
-        }
-    }
-
-    /// What the record holds once anything held for a busy mount is written.
-    /// A change is made against this, so that one held change is replaced by
-    /// the next rather than both being kept and only one written.
-    fn kept_would_be(&self) -> Vec<Saved> {
-        self.pending.as_ref().map_or_else(|| self.saved.clone(), |p| p.kept.clone())
-    }
-
-    /// What the page is told of the networks kept: their names and
-    /// protections, never a password.
-    fn tell_saved(&self) {
-        self.tell.tell(Report::Saved(self.saved.iter().map(Saved::shown).collect()));
-    }
-
-    /// Take the network named `name` out of what the phone keeps; an empty
-    /// name takes every network kept, which is what turning the switch that
-    /// remembers passwords off asks for.
-    ///
-    /// The record this station holds is the authority, not the supplicant's
-    /// own list: a network this start joined by hand is only kept once it has
-    /// an address, and one kept from an earlier start is already joined by
-    /// the generated configuration before the page is ever opened. Matching
-    /// is by the name the page showed, which is the network's own name with
-    /// what is not UTF-8 put right.
-    ///
-    /// While `/metadata` is in use the change is held in memory and written
-    /// when the page says it is free ([`Command::PersistAllowed`]); it is
-    /// never queued behind a second attempt, and the page is told only once
-    /// the record says so — a network still kept is never reported as gone.
-    fn forget(&mut self, name: &str) -> Result<Forgetting> {
-        let base = self.kept_would_be();
-        let kept: Vec<Saved> = if name.is_empty() { Vec::new() } else { base.iter().filter(|k| k.name != name).cloned().collect() };
-        if kept.len() == base.len() && !name.is_empty() {
-            // Nothing kept went by that name: say so rather than write the
-            // same record again and tell the page something was forgotten.
-            bail!("no network named {name} is kept");
-        }
-        let outcome = if self.persist_allowed {
-            remembered::save(&kept)?;
-            self.pending = None;
-            self.saved = kept;
-            self.tell_saved();
-            Forgetting::Written
-        } else {
-            self.pending = Some(Pending { kept, said: Some(name.to_string()) });
-            Forgetting::Held
-        };
-        // A network whose password is gone must not stay up on it: the
-        // supplicant is told to drop what it holds, and the address it gave
-        // goes with it.
-        let dropped = name.is_empty() || self.state.joined.as_ref().is_some_and(|j| j.name == name);
-        if dropped {
-            self.keep = None;
-            self.unaddress();
-            if let Some(r) = &self.running {
-                r.control.order("REMOVE_NETWORK all")?;
-            }
-            self.state.joined = None;
-        }
-        Ok(outcome)
-    }
-
-    /// Keep the password of a network that has just answered, so that the
-    /// next start joins it by itself.
-    ///
-    /// This is called only once the network gave an address: a password typed
-    /// wrong, or a network that would not have us, is never written down. A
-    /// record that cannot be written is said and nothing more — a phone that
-    /// cannot remember a network still has one joined now, and the page goes
-    /// on offering what is actually kept rather than what this tried to keep.
-    fn keep_saved(&mut self, network: Saved) {
-        let name = network.name.clone();
-        if !network.usable() {
-            let _ = skyward_sys::kmsg(&format!("{name} is not kept: its password cannot be used as written"));
-            return;
-        }
-        let mut next = self.kept_would_be();
-        match next.iter().position(|k| k.same(&network)) {
-            // The same password for the same network: nothing to write, and
-            // nothing to tell the page.
-            Some(at) if next[at] == network => return,
-            Some(at) => next[at] = network,
-            // A record at its cap keeps what it has: the network is joined
-            // now and joined by hand again later, which is a smaller loss
-            // than a password dropped for one that may never be seen again.
-            None if next.len() < supplicant::SAVED_MOST => next.push(network),
-            None => {
-                let _ = skyward_sys::kmsg(&format!("{name} is not kept: {} networks are already kept", supplicant::SAVED_MOST));
-                return;
-            }
-        }
-        if self.persist_allowed {
-            match remembered::save(&next) {
-                Ok(()) => {
-                    self.pending = None;
-                    self.saved = next;
-                    self.tell_saved();
-                }
-                Err(e) => {
-                    let _ = skyward_sys::kmsg(&format!("{name} is not kept: {e:#}"));
-                }
-            }
-        } else {
-            // Held until the page says `/metadata` is free; it is written
-            // then, once, by [`Station::flush_pending`], and the page is
-            // offered the network from then on, not before — a network this
-            // phone will not have at its next start is not one to show as
-            // kept.
-            self.pending = Some(Pending { kept: next, said: None });
         }
     }
 
@@ -642,7 +369,7 @@ impl Station {
 
     fn start(&self) -> Result<Running> {
         bring_up(&self.cfg, &self.modules)?;
-        let mut child = start_supplicant(&self.cfg, self.libraries.as_deref(), &self.saved)?;
+        let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
             let control = Control::open(&socket)?;
@@ -670,7 +397,6 @@ impl Station {
             asked: 0,
             probed: 0,
             retry_at: None,
-            adopt_at: Instant::now(),
             polled_at: Instant::now(),
             counted: None,
         })
@@ -678,13 +404,13 @@ impl Station {
 
     fn off(&mut self) {
         self.unaddress();
-        self.keep = None;
         if let Some(mut r) = self.running.take() {
             end(&mut r.child, Some(&r.control));
         }
         if let Err(e) = iface::set_up(&self.cfg.interface, false) {
             let _ = skyward_sys::kmsg(&format!("{e:#}"));
         }
+        self.trying = None;
         self.state = Wlan::default();
     }
 
@@ -695,14 +421,11 @@ impl Station {
         self.state.power = Power::Failed(format!("{e:#}"));
     }
 
-    fn join(&self, joined: &Joined, password: &str) -> Result<()> {
+    fn join(&self, with: &Saved) -> Result<()> {
         let r = self.running.as_ref().context("the WLAN is off")?;
         r.control.order("REMOVE_NETWORK all")?;
         let id: u32 = r.control.ask("ADD_NETWORK")?.trim().parse().context("wpa_supplicant numbered the network with no number")?;
-        // One the last scan did not see may hide its name, as one added by
-        // hand may.
-        let hidden = !r.found.iter().any(|b| b.ssid == joined.ssid);
-        for c in supplicant::network_commands(id, &joined.ssid, joined.security, password, hidden)? {
+        for c in supplicant::network_commands(id, &with.ssid, with.security, &with.password.0, with.hidden)? {
             r.control.order(&c)?;
         }
         r.control.order(&format!("SELECT_NETWORK {id}"))
@@ -746,24 +469,21 @@ impl Station {
     }
 
     fn joining(&mut self, told: &Told) {
-        if self.state.joined.is_none() {
-            // The supplicant joins a network whose password is kept by
-            // itself at the first start, before anything here has said which
-            // network it is about: that is the one thing worth taking up.
-            if matches!(told, Told::Connected) {
-                self.adopt();
-            }
-            return;
-        }
         let Some(j) = &mut self.state.joined else { return };
         match j.on(told) {
             Next::Show => {}
-            Next::Address => self.ask_address(),
+            // The keys are agreed, so the password is the network's: the
+            // screen is told what joined it, once for each time it was
+            // asked for.
+            Next::Address => {
+                if let Some(with) = self.trying.take() {
+                    self.tell.tell(Report::Joined(with));
+                }
+                self.ask_address()
+            }
             Next::Unaddress => self.unaddress(),
             Next::Forget => {
-                // The network turned the password down: there is nothing
-                // worth keeping.
-                self.keep = None;
+                self.trying = None;
                 if let Some(r) = &self.running
                     && let Err(e) = r.control.order("REMOVE_NETWORK all")
                 {
@@ -771,52 +491,6 @@ impl Station {
                 }
             }
         }
-    }
-
-    /// Take up the network the supplicant joined by itself.
-    ///
-    /// The configuration it is started with holds the networks whose
-    /// passwords are kept, so at the first start it joins one without being
-    /// told to — often before this thread has attached to its monitor, and
-    /// so without a word heard about it. What it joined is read back here and
-    /// taken up the way a network chosen on the page is, so that an address
-    /// is asked for and the page says what is connected.
-    ///
-    /// This asks nothing of the supplicant but its status, and runs at most
-    /// once every [`POLL`]: a kept network with a password the access point
-    /// no longer takes must not become a join attempt every time the loop
-    /// wakes.
-    fn adopt(&mut self) {
-        let Some(r) = &mut self.running else { return };
-        r.adopt_at = Instant::now() + POLL;
-        if self.state.joined.is_some() || self.saved.is_empty() {
-            return;
-        }
-        // A plain STATUS has Android's supplicant tell every listener again
-        // that the network is connected; this one leaves that out.
-        let status = match r.control.ask("STATUS-NO_EVENTS") {
-            Ok(status) => status,
-            Err(e) => return self.lost(e),
-        };
-        let fields = supplicant::fields(&status);
-        if fields.get("wpa_state") != Some(&"COMPLETED") {
-            return;
-        }
-        let Some(ssid) = fields.get("ssid").and_then(|name| supplicant::unescape(name).ok()) else { return };
-        let Some(saved) = self.saved.iter().find(|s| s.ssid == ssid) else {
-            // Only a kept network is one the supplicant is configured to
-            // join, so this is a connection made by something else, and no
-            // page should claim it.
-            return;
-        };
-        let (name, security) = (saved.name.clone(), saved.security);
-        let _ = skyward_sys::kmsg(&format!("the supplicant joined {name} by itself"));
-        // Nothing is being kept for it: it is already among what is kept.
-        self.keep = None;
-        self.state.joined = Some(Joined { ssid, name, security, stage: Stage::Joining });
-        // The event the supplicant sent, now that the page knows which
-        // network it was about: the address is asked for from there.
-        self.joining(&Told::Connected);
     }
 
     /// Ask the network for an address, on a thread of its own.
@@ -899,11 +573,6 @@ impl Station {
         if let Some(j) = &mut self.state.joined {
             j.stage = Stage::Connected(link);
         }
-        // The network answered, which is what keeping its password waits for:
-        // a join that never got this far keeps nothing.
-        if let Some(network) = self.keep.take() {
-            self.keep_saved(network);
-        }
         if let Some(dns) = look {
             self.probe(dns);
         }
@@ -929,7 +598,56 @@ impl Station {
         }
         let Some(Joined { stage: Stage::Connected(link), .. }) = &mut self.state.joined else { return };
         let _ = skyward_sys::kmsg(&format!("the network on {} {reach}", self.cfg.interface));
+        let online = reach == Reach::Online;
         link.reach = Some(reach);
+        if online {
+            self.ask_time();
+        }
+    }
+
+    /// Whether the network joined was found to reach the internet.
+    fn online(&self) -> bool {
+        matches!(&self.state.joined, Some(Joined { stage: Stage::Connected(link), .. }) if link.reach == Some(Reach::Online))
+    }
+
+    /// The network joined reaches the internet: unless the system clock
+    /// was set from it already, or the servers are being asked, ask them
+    /// the time on a thread of its own, their names looked up in the
+    /// network's own DNS servers.
+    fn ask_time(&mut self) {
+        let Some(dns) = self.running.as_ref().and_then(|r| r.lease.as_ref()).map(|h| h.lease.dns.clone()) else { return };
+        if !self.sought.online() {
+            return;
+        }
+        let back = self.back.clone();
+        thread::spawn(move || back.tell(Inbox::Time(sntp::query(&dns))));
+    }
+
+    /// The servers gave the time, which the system clock is set to and
+    /// the screen told of, or gave none: they are asked again when a
+    /// network is next found to reach the internet, and at once where one
+    /// was while they were being asked. A time got is the time whatever
+    /// has become of the network since.
+    fn timed(&mut self, answer: Result<Time>) {
+        let set = answer.and_then(|time| {
+            let stood = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let now = time.now();
+            skyward_sys::clock::set(now)?;
+            Ok(format!("clock set to {} ms, as {} at stratum {} gave it; it stood at {} ms", now.as_millis(), time.server, time.stratum, stood.as_millis()))
+        });
+        match set {
+            Ok(done) => {
+                let _ = skyward_sys::kmsg(&done);
+                self.sought.set();
+                self.tell.tell(Report::Clock);
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("clock not set from the network: {e:#}"));
+                if self.sought.failed() && self.online() {
+                    self.ask_time();
+                }
+            }
+        }
     }
 
     /// Give the address back, and stop asking for one or keeping it.
@@ -972,12 +690,8 @@ impl Station {
             }
             return self.ask_address();
         }
-        let adopt = self.state.joined.is_none() && !self.saved.is_empty() && now >= r.adopt_at;
         if now >= r.polled_at + POLL {
             self.poll_link();
-        }
-        if adopt {
-            self.adopt();
         }
         if let Some(r) = &self.running
             && r.lease.is_some()
@@ -1046,56 +760,63 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         for w in &cfg.writes {
             fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
         }
-        let until = Instant::now() + INTERFACE_WAIT;
-        while !net.exists() {
-            ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
-            thread::sleep(Duration::from_millis(100));
+    }
+    let until = Instant::now() + INTERFACE_WAIT;
+    while !net.exists() {
+        ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
+        thread::sleep(INTERFACE_POLL);
+    }
+    // The driver makes its interface before it will take it up: on a cold
+    // start it is still handing the chip its firmware, and the open answers
+    // busy until that ends, seconds after the interface appears. Waiting
+    // for the interface alone left the first try to fail, and the screen to
+    // say so until the WLAN was asked for a second time.
+    loop {
+        match iface::set_up(&cfg.interface, true) {
+            Ok(()) => return Ok(()),
+            Err(e) if !still_coming_up(&e) || Instant::now() >= until => return Err(e),
+            Err(_) => thread::sleep(INTERFACE_POLL),
         }
     }
-    iface::set_up(&cfg.interface, true)
 }
 
-/// Put a file the driver asks for where the firmware loader looks. A file
-/// the phone does not have is left out: the driver goes on with what it
-/// has of its own, and the settings one carries are not worth the driver
-/// never starting at all.
+/// Whether what the driver answered says it has the interface but is not
+/// ready to have it taken up yet.
+fn still_coming_up(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| io.raw_os_error() == Some(libc::EBUSY))
+}
+
+/// Put a file the driver asks for where the firmware loader looks. One the
+/// phone may be without is passed over where the phone has none, and the
+/// loader then tells the driver so, as it does in the phone's own system.
 fn place(file: &Firmware) -> Result<()> {
     let to = Path::new(FIRMWARE).join(&file.name);
     let dir = to.parent().expect("a firmware file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    let held = |path: &Path| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if file.optional && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
     let bytes = match &file.partition {
-        None => match fs::read(&file.path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                skyward_sys::kmsg(&format!("{} is not there; the driver goes without it", file.path))?;
-                return Ok(());
-            }
-            Err(e) => return Err(e).with_context(|| format!("read {}", file.path)),
-        },
+        None => held(Path::new(&file.path)).with_context(|| format!("read {}", file.path))?,
         Some(partition) => {
             let at = Path::new(PARTITIONS).join(partition);
             fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
             skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
-            let from = at.join(&file.path);
-            let read: Result<Option<Vec<u8>>> = match from.exists() {
-                true => fs::read(&from).map(Some).with_context(|| format!("read {} on {partition}", file.path)),
-                false => {
-                    skyward_sys::kmsg(&format!("{} is not on {partition}; the driver goes without it", file.path))?;
-                    Ok(None)
-                }
-            };
+            let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
             skyward_block::mount::umount(&at)?;
-            match read? {
-                Some(bytes) => bytes,
-                None => return Ok(()),
-            }
+            read?
         }
     };
-    fs::write(&to, bytes).with_context(|| format!("write {}", to.display()))
+    match bytes {
+        Some(bytes) => fs::write(&to, bytes).with_context(|| format!("write {}", to.display())),
+        None => skyward_sys::kmsg(&format!("the phone has no {}, and the driver starts without it", file.path)),
+    }
 }
 
 /// Start the supplicant on the interface, and wait for its control socket.
-fn start_supplicant(cfg: &Config, libraries: Option<&Path>, saved: &[Saved]) -> Result<Child> {
+fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     let home = Path::new(HOME);
     let sockets = home.join("sockets");
     fs::create_dir_all(&sockets).with_context(|| format!("make {}", sockets.display()))?;
@@ -1103,15 +824,12 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>, saved: &[Saved]) -> 
     std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", sockets.display()))?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770)).with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
     let settings = home.join("wpa_supplicant.conf");
-    // The runtime configuration contains passphrases too. Create it
-    // privately from the first byte; root starts the supplicant before it
-    // drops privileges, and the Wi-Fi account owns later reads.
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    // The network credentials go only through the control socket. Keep
+    // the configuration private to the supplicant even on a restart.
     let mut config = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
         .open(&settings).with_context(|| format!("make {}", settings.display()))?;
     config.set_permissions(fs::Permissions::from_mode(0o600))?;
-    config.write_all(supplicant::config_text(&sockets.to_string_lossy(), saved).as_bytes())
+    write!(config, "ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display())
         .with_context(|| format!("write {}", settings.display()))?;
     std::os::unix::fs::chown(&settings, Some(WIFI), Some(WIFI))
         .with_context(|| format!("give {} to the supplicant", settings.display()))?;

@@ -7,6 +7,14 @@ use skyward_programs::{
 use std::{collections::HashMap, path::Path};
 
 #[test]
+fn plk110_prepares_the_nxp_controller_before_the_key_programs() {
+    let config = skyward_config::DeviceConfig::parse(include_str!("../../../devices/plk110.toml")).unwrap();
+    assert!(config.modules.load.iter().any(|module| module == "nxp-nci"));
+    let node = config.owners.iter().find(|rule| rule.paths.iter().any(|path| path == "/dev/nq-nci")).unwrap();
+    assert_eq!((node.user.as_str(), node.group.as_str(), node.mode), ("nfc", "nfc", 0o660));
+}
+
+#[test]
 fn plk110_discovers_keys_and_both_supplicant_services_from_stock_partitions() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plk110-stock");
     let partitions = PARTITIONS
@@ -25,7 +33,7 @@ fn plk110_discovers_keys_and_both_supplicant_services_from_stock_partitions() {
     .into_iter()
     .map(|(k, v)| (k.into(), v.into()))
     .collect();
-    let phone = Phone::read(partitions, props).expect("all stock scripts and manifests must parse");
+    let phone = Phone::read(partitions, props, None).expect("all stock scripts and manifests must parse");
     let steps =
         secure::steps(&phone).expect("stock descriptions must resolve a complete key chain");
     let paths: Vec<_> = secure::programs(&steps)
@@ -37,6 +45,7 @@ fn plk110_discovers_keys_and_both_supplicant_services_from_stock_partitions() {
         .iter()
         .map(|step| match step {
             Step::Start(p) => p.service.path.rsplit('/').next().unwrap(),
+            Step::Drive(driver) => driver.module,
             Step::ServeElements => "OMAPI",
         })
         .collect();

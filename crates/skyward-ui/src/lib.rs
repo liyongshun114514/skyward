@@ -12,14 +12,17 @@ pub mod geom;
 pub mod glow;
 pub mod icons;
 pub mod lang;
+pub mod line;
 pub mod motion;
 pub mod pages;
 pub mod search;
 pub mod settings;
 pub mod splash;
+pub mod slots;
 pub mod sprite;
 pub mod surface;
 pub mod term;
+pub(crate) mod texts;
 pub mod theme;
 pub mod widgets;
 

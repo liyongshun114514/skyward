@@ -1,78 +1,42 @@
-//! The Wi-Fi networks the recovery keeps between starts, and how they are
-//! written down.
-//!
-//! A recovery cannot ask the phone's own system to remember a network: the
-//! framework that would is not running. What it can do is write the same
-//! thing down for itself, on `/metadata` — a real filesystem that is there
-//! before the data partition opens, and one the recovery keeps read-only
-//! except while it writes.
-//!
-//! The record is a password written down. What that is worth is said where
-//! the switch that offers it is drawn, and here it is only made as narrow as
-//! this program can make it: the file is created (and kept) readable by its
-//! owner alone, a password is never put in the kernel log or in an error
-//! message, and a start cut off mid-write leaves the old record or the new
-//! one and never half of either.
-//!
-//! What is written *where* lives in [`skyward_net::supplicant`], beside the
-//! configuration generated from it at every start: the format and the
-//! generated `wpa_supplicant.conf` are one thing, and this module only owns
-//! the file's mode, its atomic replacement, and the read/write around the
-//! metadata mount.
+//! Build 22 Wi-Fi records. Import only when networks.json is absent;
+//! the old writer is retained solely for host regression fixtures.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use skyward_net::supplicant::{self, Saved};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::Path;
+#[cfg(test)]
+use anyhow::bail;
+#[cfg(test)]
+use std::fs::{File, OpenOptions};
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+pub fn import(path: &Path) -> Result<skyward_net::saved::SavedNetworks> {
+    use skyward_net::saved::{Saved, SavedNetworks, Secret, SSID_MAX};
+    let mut networks = SavedNetworks::default();
+    for old in read_at(path)? {
+        if old.ssid.len() <= SSID_MAX {
+            networks.remember(Saved { ssid: old.ssid, security: old.security, password: Secret(old.password), hidden: false });
+        }
+    }
+    Ok(networks)
+}
 
 /// Where the networks whose passwords are kept are written. `/metadata` is
 /// there before the data partition opens, which is why a phone can join a
 /// kept network without anyone unlocking anything first.
 pub const FILE: &str = "/metadata/skyward/wlan";
 
-/// The folder the record lives in, beside the recovery's settings.
-const FOLDER: &str = "/metadata/skyward";
-
-/// What a write goes into first, to be moved over the record whole.
-const WRITING: &str = "/metadata/skyward/wlan.new";
-
 /// The record holds passwords: only the recovery's own user may read it.
+#[cfg(test)]
 const FILE_MODE: u32 = 0o600;
 
 /// And only it may list the folder it is in.
+#[cfg(test)]
 const FOLDER_MODE: u32 = 0o700;
-
-/// The networks kept, read from where they are written.
-///
-/// A record that cannot be read is no record: none is joined by itself, and
-/// why goes to the kernel log. This is not a failure worth stopping the WLAN
-/// for — a phone whose `/metadata` will not mount still has a radio, and a
-/// network joined by hand still works, it is only not remembered.
-pub fn load() -> Vec<Saved> {
-    match with_metadata(|| read_at(Path::new(FILE))) {
-        Ok(kept) => kept,
-        Err(e) => {
-            let _ = skyward_sys::kmsg(&format!("the networks kept were not read: {e:#}"));
-            Vec::new()
-        }
-    }
-}
-
-/// Write `kept` where a later start finds it, or take the record away when
-/// there is none to keep.
-///
-/// The metadata mount is made writable for the length of the write alone and
-/// read-only again after it, whether the write worked or not, through the
-/// recovery's one gate for that ([`crate::settings::with_writable_metadata`]);
-/// the settings file is written through the same gate, so a settings write
-/// and a record write never see the mount in the other's state. The write
-/// goes into a file beside the record, is flushed, and is moved over it
-/// whole.
-pub fn save(kept: &[Saved]) -> Result<()> {
-    with_writable_metadata(|| write_at(Path::new(FOLDER), Path::new(FILE), Path::new(WRITING), kept))
-}
 
 /// What the file holds, read from `path`. A file that is not there is no
 /// networks kept rather than a failure.
@@ -88,6 +52,7 @@ fn read_at(path: &Path) -> Result<Vec<Saved>> {
 /// `kept` into `writing`, flushed, then moved over `file`, with `folder`
 /// made private to its owner. No password reaches a context or an error
 /// message: only paths and counts are said.
+#[cfg(test)]
 fn write_at(folder: &Path, file: &Path, writing: &Path, kept: &[Saved]) -> Result<()> {
     if kept.len() > supplicant::SAVED_MOST {
         bail!("{} networks are more than the {} kept", kept.len(), supplicant::SAVED_MOST);
@@ -138,20 +103,12 @@ fn write_at(folder: &Path, file: &Path, writing: &Path, kept: &[Saved]) -> Resul
 /// cannot be opened leaves the write standing: what was written is complete
 /// already, and failing the whole thing over the folder's own flush would
 /// say a record was not kept when it is.
+#[cfg(test)]
 fn sync_folder(folder: &Path) {
     if let Ok(dir) = File::open(folder) {
         let _ = dir.sync_all();
     }
 }
-
-// The metadata mount is the recovery's one shared resource: the settings are
-// written through it too, and a remount to read-only by one writer while the
-// other is still writing would either fail that write or, worse, let it be
-// lost. `crate::settings` owns the gate (mounting /metadata when it is not
-// mounted, a mutex around the pair, and the read-only state put back even
-// when the work fails), so both files go through it and neither remounts
-// anything of its own.
-use crate::settings::{with_metadata, with_writable_metadata};
 
 #[cfg(test)]
 mod tests {
@@ -162,14 +119,29 @@ mod tests {
         Saved { ssid: ssid.to_vec(), name: String::from_utf8_lossy(ssid).into_owned(), security, password: password.into() }
     }
 
-    /// A record written where the test can reach it, with the same code the
-    /// phone's record is written by.
+    /// Write the legacy format as build 22 did.
     fn write(dir: &Path, kept: &[Saved]) -> Result<()> {
         write_at(&dir.join("skyward"), &dir.join("skyward/wlan"), &dir.join("skyward/wlan.new"), kept)
     }
 
     fn read(dir: &Path) -> Result<Vec<Saved>> {
         read_at(&dir.join("skyward/wlan"))
+    }
+
+    #[test]
+    fn build22_credentials_migrate_once_by_raw_ssid_without_logging_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skyward/wlan");
+        assert!(import(&path).unwrap().all().is_empty());
+        let password = "private password";
+        write(dir.path(), &[kept(b"Cafe", Security::Open, ""), kept(b"\xff", Security::PskSae, password)]).unwrap();
+        let migrated = import(&path).unwrap();
+        assert_eq!(migrated.all().len(), 2);
+        assert_eq!(migrated.all()[0].ssid, b"\xff");
+        assert_eq!(migrated.all()[0].password.0, password);
+        assert_eq!(migrated.all()[0].security, Security::PskSae);
+        assert!(!format!("{migrated:?}").contains(password));
+        assert_eq!(skyward_net::saved::SavedNetworks::read(&migrated.text()).unwrap(), migrated);
     }
 
     #[test]

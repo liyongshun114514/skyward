@@ -134,7 +134,8 @@ fn main() -> Result<()> {
             // The bootloader refuses an image whose vbmeta names a smaller
             // rollback index than the one it keeps for the slot, unlocked or
             // not, so the stock image's own is kept.
-            let rollback = rollback_index(&stock)?;
+            let rollback = avb::stock_rollback_index(&std::fs::read(&stock).with_context(|| format!("read {}", stock.display()))?)
+                .with_context(|| format!("{} has no valid vbmeta header to read the rollback index from", stock.display()))?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
             // A stock recovery ramdisk has no third-party tree; refuse to build
@@ -248,27 +249,6 @@ fn partition_size(stock: &Path) -> Result<usize> {
     Ok(usize::try_from(size)?)
 }
 
-/// The rollback index the stock image's vbmeta names, which the bootloader
-/// keeps for the slot and compares with the vbmeta of every image it starts:
-/// an image naming a smaller one is refused as a downgrade.
-fn rollback_index(stock: &Path) -> Result<u64> {
-    let field = |bytes: &[u8]| u64::from_be_bytes(bytes.try_into().expect("eight bytes"));
-    let mut file = File::open(stock).with_context(|| format!("open {}", stock.display()))?;
-    let size = file.metadata().with_context(|| format!("stat {}", stock.display()))?.len();
-    ensure!(size >= 64, "{} is too short to hold an AVB footer", stock.display());
-    file.seek(SeekFrom::Start(size - 64)).with_context(|| format!("seek in {}", stock.display()))?;
-    let mut footer = [0u8; 64];
-    file.read_exact(&mut footer).with_context(|| format!("read {}", stock.display()))?;
-    ensure!(&footer[..4] == b"AVBf", "{} does not end in an AVB footer", stock.display());
-    let (offset, len) = (field(&footer[20..28]), field(&footer[28..36]));
-    ensure!(len >= 128 && offset + len <= size, "{} names its vbmeta image beyond its own end", stock.display());
-    file.seek(SeekFrom::Start(offset)).with_context(|| format!("seek in {}", stock.display()))?;
-    let mut header = [0u8; 128];
-    file.read_exact(&mut header).with_context(|| format!("read {}", stock.display()))?;
-    ensure!(&header[..4] == b"AVB0", "{} holds no vbmeta image where its footer points", stock.display());
-    Ok(field(&header[112..120]))
-}
-
 /// What a recovery image says about the build it is: the version and patch
 /// levels of its own ramdisk's system and vendor partition, which are older
 /// than those installed beside it whenever the phone has taken an update.
@@ -283,8 +263,8 @@ const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.
 /// profiles do, only the timer slack applies here.
 const TASK_PROFILES: &[u8] = include_bytes!("task_profiles.json");
 
-/// The init rules that give the USB port file transfer beside adb, which a
-/// stock recovery does not offer.
+/// The init rules that give the USB port file transfer, beside adb or
+/// alone, which a stock recovery does not offer.
 const MTP_RC: &[u8] = include_bytes!("mtp.rc");
 
 /// A property file without the lines that set any of `names`.

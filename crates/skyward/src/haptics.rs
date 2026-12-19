@@ -1,3 +1,4 @@
+use crate::waveform::{made, scaled, share, ticks, RATE, TICKS_RATE};
 use anyhow::{anyhow, ensure, Context, Result};
 use evdev::raw_stream::RawDevice;
 use skyward_config::Strength;
@@ -45,8 +46,11 @@ pub struct Haptics {
     dev: File,
     /// What the motor swings at, in hertz.
     hz: f32,
+    plk: bool,
     click: Click,
     strength: Strength,
+    /// Whether the driver is given the strength in the samples it plays.
+    scale_samples: bool,
     /// The click playing, by its slot and its count, until it is taken
     /// away; a click taken away early by the next is not taken away again.
     playing: Arc<Mutex<Option<(i16, u64)>>>,
@@ -68,7 +72,7 @@ impl Haptics {
     /// The force-feedback device and the configured click. Loading a click
     /// fills the driver's queue with what it plays, so the click is loaded
     /// only as it is played.
-    pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
+    pub fn open(cfg: &skyward_config::Haptics, plk: bool) -> Result<Haptics> {
         let (path, name, dev) = motor()?;
         let hz = shapes::resonance(&cfg.resonance, cfg.resonance_in_hertz)?;
         ensure!((20.0..=1000.0).contains(&hz), "the motor is said to swing at {hz} Hz, which no motor does");
@@ -82,7 +86,7 @@ impl Haptics {
                 Click::Made
             }
         };
-        Ok(Haptics { dev, hz, click, strength: cfg.strength, playing: Arc::new(Mutex::new(None)), clicks: 0 })
+        Ok(Haptics { dev, hz, click, plk, scale_samples: cfg.scale_samples, strength: cfg.strength, playing: Arc::new(Mutex::new(None)), clicks: 0 })
     }
 
     /// One short click at the strength the slider's `position` gives, after
@@ -90,15 +94,19 @@ impl Haptics {
     pub fn click(&mut self, position: f32) -> Result<Duration> {
         let click = match &self.click {
             Click::Kept(id) => Click::Kept(*id),
+            _ if !self.plk => Click::Samples { data: made(self.hz), rate: RATE },
             _ => Click::Samples { data: shapes::click(self.hz, position), rate: shapes::RATE },
         };
-        self.start(click, shapes::share(&self.strength, position))
+        self.start(click, share(&self.strength, position))
     }
 
     /// The ticks of the screen going off: two short clicks at the motor's
     /// own frequency, the second lighter, as strong as the phone's own system
     /// plays them whatever the slider says. Gives how long they take.
     pub fn ticks(&mut self) -> Result<Duration> {
+        if !self.plk {
+            return self.start(Click::Samples { data: ticks(self.hz), rate: TICKS_RATE }, shapes::TICKS_STRENGTH);
+        }
         let first = self.start(Click::Samples { data: shapes::tick(self.hz), rate: shapes::RATE }, shapes::TICKS_STRENGTH)?;
         std::thread::sleep(shapes::TICK_GAP);
         let second = self.start(Click::Samples { data: shapes::tick(self.hz), rate: shapes::RATE }, shapes::TICKS_STRENGTH * shapes::TICK_SECOND)?;
@@ -112,7 +120,7 @@ impl Haptics {
         if let Some((slot, _)) = playing.take() {
             erase(&self.dev, slot).context("take away the click still playing")?;
         }
-        let loaded = upload(&self.dev, &click, share).context("load the click")?;
+        let loaded = upload(&self.dev, &click, share, self.scale_samples).context("load the click")?;
         play(&mut self.dev, loaded.slot).context("play the click")?;
         self.clicks += 1;
         let this = (loaded.slot, self.clicks);
@@ -140,8 +148,8 @@ impl Haptics {
 /// Play the configured click once at the slider's `position`, or else the
 /// ticks of the screen going off, saying how strongly and for how long, for
 /// trying out a motor.
-pub fn probe(cfg: &skyward_config::Haptics, position: f32, ticks: bool) -> Result<()> {
-    let mut haptics = Haptics::open(cfg)?;
+pub fn probe(cfg: &skyward_config::Haptics, plk: bool, position: f32, ticks: bool) -> Result<()> {
+    let mut haptics = Haptics::open(cfg, plk)?;
     let (what, strength, length) = if ticks {
         ("ticks", shapes::TICKS_STRENGTH, haptics.ticks()?)
     } else {
@@ -223,10 +231,18 @@ const _: () = assert!(std::mem::offset_of!(Samples, length) == 4);
 const _: () = assert!(std::mem::offset_of!(Samples, rate) == 8);
 const _: () = assert!(std::mem::offset_of!(Samples, data) == 16);
 
-/// Load `click` at `share` of its full strength as a custom periodic effect
-/// in a slot of its own. The driver drives the motor at the click's samples,
-/// scaled by the magnitude.
-fn upload(dev: &File, click: &Click, share: f32) -> Result<Loaded> {
+/// Load `click` at `share` of its full strength as a custom periodic
+/// effect in a slot of its own. The driver drives the motor at the click's
+/// highest voltage times the magnitude; where it is given the strength in
+/// the samples it plays, `scale_samples`, they are made that share of
+/// themselves and the magnitude is the full one.
+fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<Loaded> {
+    let share = share.clamp(0.0, 1.0);
+    // Kept until the driver has copied what the effect points to.
+    let lighter = match click {
+        Click::Samples { data, .. } if scale_samples => Some(scaled(data, share)),
+        _ => None,
+    };
     // The driver tells the two kinds apart by the length in bytes of what
     // the effect points to, and loads nothing for any other length, though
     // the upload still succeeds. For a waveform it keeps it reads the
@@ -243,14 +259,14 @@ fn upload(dev: &File, click: &Click, share: f32) -> Result<Loaded> {
         Click::Samples { data, rate } => {
             samples.length = u32::try_from(data.len())?;
             samples.rate = *rate;
-            samples.data = data.as_ptr();
+            samples.data = lighter.as_deref().unwrap_or(data).as_ptr();
             (std::mem::size_of::<Samples>(), (&mut samples as *mut Samples).cast::<i16>())
         }
     };
     let periodic = libc::ff_periodic_effect {
         waveform: FF_CUSTOM,
         period: 0,
-        magnitude: (share.clamp(0.0, 1.0) * f32::from(i16::MAX)).round() as i16,
+        magnitude: if lighter.is_some() { i16::MAX } else { (share * f32::from(i16::MAX)).round() as i16 },
         offset: 0,
         phase: 0,
         envelope: libc::ff_envelope { attack_length: 0, attack_level: 0, fade_length: 0, fade_level: 0 },

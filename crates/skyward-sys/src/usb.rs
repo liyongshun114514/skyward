@@ -1,6 +1,7 @@
 //! The functions the USB port offers, which init sets up as
-//! `sys.usb.config` asks: adb while the recovery waits, with files over MTP
-//! beside it while file transfer is on.
+//! `sys.usb.config` asks. While the recovery waits the port rests: it
+//! offers adb while adb is on, and files over MTP while file transfer is
+//! on, each whatever the other does, and nothing with both off.
 
 use crate::{prop, set_prop};
 use anyhow::{bail, Context, Result};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub mod fastboot;
 
+static ADB: AtomicBool = AtomicBool::new(true);
 static MTP: AtomicBool = AtomicBool::new(false);
 
 /// What init reads to set the port up, and what it writes once it has: a
@@ -53,15 +55,31 @@ impl Props for System {
 
 /// What the port offers while nothing else has it.
 pub fn resting() -> &'static str {
-    if MTP.load(Ordering::Relaxed) {
-        "mtp,adb"
-    } else {
-        "adb"
+    rest(ADB.load(Ordering::Relaxed), MTP.load(Ordering::Relaxed))
+}
+
+/// What a port at rest offers with `adb` and file transfer each on or off.
+fn rest(adb: bool, mtp: bool) -> &'static str {
+    match (adb, mtp) {
+        (true, true) => "mtp,adb",
+        (true, false) => "adb",
+        (false, true) => "mtp",
+        (false, false) => "none",
     }
 }
 
-/// Whether MTP goes beside adb while the port rests: from when its function
-/// has its descriptors until it goes.
+/// Whether a port offering `config` offers MTP.
+pub fn offers_mtp(config: &str) -> bool {
+    config.split(',').any(|function| function == "mtp")
+}
+
+/// Whether the port offers adb while it rests.
+pub fn set_adb(on: bool) {
+    ADB.store(on, Ordering::Relaxed);
+}
+
+/// Whether the port offers MTP while it rests: from when its function has
+/// its descriptors until it goes.
 pub fn set_mtp(on: bool) {
     MTP.store(on, Ordering::Relaxed);
 }
@@ -75,13 +93,18 @@ pub fn set(config: &str, timeout: Duration) -> Result<()> {
 
 /// Hand the port to `config` through "none", which stops the programs
 /// serving it and takes every function off; init then sets the port up
-/// once the programs behind the new configuration are ready.
+/// once the programs behind the new configuration are ready. A port that
+/// holds nothing already is not asked for "none" again: init would run its
+/// rule for "none" once more, after `config` is asked for, and the rule's
+/// last line writes whatever is asked for then as the port's state, before
+/// the port is set up.
 pub fn switch(config: &str, timeout: Duration) -> Result<()> {
     switch_over(&System, config, timeout)
 }
 
 fn switch_over(props: &dyn Props, config: &str, timeout: Duration) -> Result<()> {
     set_over(props, "none", timeout)?;
+    if config == "none" { return Ok(()); }
     set_over(props, config, timeout)
 }
 
@@ -106,7 +129,7 @@ fn set_over(props: &dyn Props, config: &str, timeout: Duration) -> Result<()> {
     // keeps every later request off the port. Only the file transfer rules
     // are gated on it, so only there is a refusal the request's own failure.
     if let Err(e) = props.set(DISABLE, "0")
-        && config.contains("mtp")
+        && offers_mtp(config)
     {
         return Err(e).with_context(|| format!("init refused {DISABLE}=0, which the rules for {config} are gated on"));
     }
@@ -175,7 +198,7 @@ fn wait_free(props: &dyn Props, timeout: Duration) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+mod switch_tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -264,11 +287,11 @@ mod tests {
                     props.insert("sys.usb.ffs.ready".to_string(), "1".to_string());
                     props.insert(STATE.to_string(), "fastboot".to_string());
                 }
-                "mtp,adb" => {
+                "mtp" | "mtp,adb" => {
                     if props.get(DISABLE).map(String::as_str) != Some("0") {
                         return;
                     }
-                    props.insert(STATE.to_string(), "mtp,adb".to_string());
+                    props.insert(STATE.to_string(), config.to_string());
                 }
                 _ => {}
             }
@@ -390,9 +413,40 @@ mod tests {
     }
 
     #[test]
+    fn leaving_fastboot_with_adb_off_does_not_start_adbd_or_repeat_none() {
+        let init = Init::in_fastboot();
+        switch_over(&init, rest(false, false), T).unwrap();
+        assert_eq!(init.said(fastboot::SERVICE_PROP).as_deref(), Some("stopped"));
+        switch_over(&init, rest(false, true), T).unwrap();
+        assert_eq!(init.said(STATE).as_deref(), Some("mtp"));
+        assert!(init.asked(DISABLE, "0"));
+        assert!(!init.asked(CONFIG, "adb"));
+        assert_eq!(init.writes.borrow().iter().filter(|(n, v)| n == CONFIG && v == "none").count(), 1);
+    }
+
+    #[test]
     fn a_port_that_stays_down_says_what_it_says() {
         let init = Init::at(&[(CONFIG, "adb"), (STATE, "adb")]);
         let why = format!("{:#}", set_over(&init, "sideload", Duration::from_millis(100)).unwrap_err());
         assert!(why.contains("sys.usb.state") && why.contains("sideload"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_port_at_rest_offers_what_each_switch_says_whatever_the_other_does() {
+        assert_eq!(rest(true, false), "adb");
+        assert_eq!(rest(true, true), "mtp,adb");
+        assert_eq!(rest(false, true), "mtp", "file transfer goes on with adb off");
+        assert_eq!(rest(false, false), "none", "and with both off the port offers nothing");
+    }
+
+    #[test]
+    fn a_configuration_tells_whether_it_offers_mtp() {
+        assert!(offers_mtp("mtp,adb") && offers_mtp("mtp"));
+        assert!(!offers_mtp("adb") && !offers_mtp("none") && !offers_mtp("sideload") && !offers_mtp("fastboot"));
     }
 }

@@ -98,6 +98,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99a8b1acf1c1749062af7f82b410d72b36c15def030f7e2b6e3454f235aa57"
 
 [[package]]
+name = "android-sparse-image"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1ec303975a4aaa51d02f3f90bc2add1c962e360f5c6dcf07cb56c05219ce1c4"
+dependencies = [
+ "bytes",
+ "log",
+ "strum",
+ "thiserror",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -682,6 +694,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "deunicode"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
+
+[[package]]
 name = "dhcproto"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -921,6 +939,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 
 [[package]]
+name = "fixed_decimal"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2214fb00f669ee96bee5bb29dfb1ddabe058b2bc426817efc79afa03c9bc55ae"
+dependencies = [
+ "displaydoc",
+ "smallvec",
+ "writeable",
+]
+
+[[package]]
 name = "flagset"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1125,6 +1154,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_casemap"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a6f143e9349267b80ae071a6ec25d4797c45756d8b2671a8b24b7b25b81ab94"
+dependencies = [
+ "icu_casemap_data",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_provider",
+ "potential_utf",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_casemap_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71a5c321208537711696af55bc2ab5dad939e4f6e0aef92dd6a2555deceedf3a"
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1132,6 +1183,7 @@ checksum = "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
 dependencies = [
  "displaydoc",
  "potential_utf",
+ "serde",
  "utf8_iter",
  "yoke",
  "zerofrom",
@@ -1153,6 +1205,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_locale_fallback"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "406e9ae5b95d8aa37db6293405931b766a6172d1848daee22d70eb44aa78a43c"
+dependencies = [
+ "icu_locale_core",
+ "icu_locale_fallback_data",
+ "icu_provider",
+ "potential_utf",
+ "tinystr",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_locale_fallback_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3632ebbd0c5c3637ba1a40bdf8288f2cb9d2268e73441a69d5fc73d7cfbaa87c"
+
+[[package]]
 name = "icu_normalizer"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1171,6 +1243,25 @@ name = "icu_normalizer_data"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
+
+[[package]]
+name = "icu_plurals"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ef046647b445acf95ce0f8083fa292467d3df649959fa9a20f3f8abfd957c5d"
+dependencies = [
+ "fixed_decimal",
+ "icu_locale_fallback",
+ "icu_plurals_data",
+ "icu_provider",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_plurals_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43ff7df2c1a1d41588a6ddcba354d513d4a3e10eec22c06fe56d13c12a848ea"
 
 [[package]]
 name = "icu_properties"
@@ -1201,6 +1292,8 @@ checksum = "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514"
 dependencies = [
  "displaydoc",
  "icu_locale_core",
+ "serde",
+ "stable_deref_trait",
  "writeable",
  "yoke",
  "zerofrom",
@@ -1381,9 +1474,9 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.107"
+version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+checksum = "7883d941dae510fb2d978fc3fe018c71c9e2892fd38854de3e8b92c2e5ad9cc5"
 dependencies = [
  "cfg-if",
  "wasm-bindgen",
@@ -1548,6 +1641,12 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "miniloop"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad14b72c9fa5a663d069c582d576e5336995e3fafe7d0965d2bba3db1f98c40c"
 
 [[package]]
 name = "miniz_oxide"
@@ -1818,6 +1917,8 @@ version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
+ "serde_core",
+ "writeable",
  "zerovec",
 ]
 
@@ -2362,12 +2463,13 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skyward"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
  "evdev",
  "hex",
+ "httparse",
  "libc",
  "procfs",
  "skyward-backup",
@@ -2396,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-backup"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -2411,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-binder"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2420,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-block"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -2432,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-bootimg"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "abootimg-oxide",
  "anyhow",
@@ -2444,7 +2546,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-config"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -2453,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-crypto"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2469,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-files"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2477,10 +2579,11 @@ dependencies = [
 
 [[package]]
 name = "skyward-info"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
+ "prost",
  "rsproperties",
  "skyward-block",
  "skyward-config",
@@ -2491,9 +2594,10 @@ dependencies = [
 
 [[package]]
 name = "skyward-install"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "abootimg-oxide",
+ "android-sparse-image",
  "anyhow",
  "cms",
  "cpio",
@@ -2509,6 +2613,7 @@ dependencies = [
  "skyward-bootimg",
  "skyward-config",
  "skyward-info",
+ "skyward-lp",
  "skyward-sys",
  "skyward-systems",
  "skyward-vab",
@@ -2521,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-lp"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "sha2 0.10.9",
@@ -2530,7 +2635,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-modules"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2539,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-mtp"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "jiff",
@@ -2552,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-net"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -2569,12 +2674,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "skyward-block",
+ "sntpc",
  "ureq",
 ]
 
 [[package]]
 name = "skyward-omapi"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "skyward-binder",
@@ -2583,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-pack"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2601,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-preview"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "png",
@@ -2618,9 +2724,10 @@ dependencies = [
 
 [[package]]
 name = "skyward-programs"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
+ "object",
  "roxmltree",
  "skyward-config",
  "skyward-omapi",
@@ -2630,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-sys"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2639,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-system-init"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2652,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-systems"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "abootimg-oxide",
  "anyhow",
@@ -2671,19 +2778,23 @@ dependencies = [
 
 [[package]]
 name = "skyward-ui"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
  "anyhow",
+ "deunicode",
  "drm",
  "drm-ffi",
+ "icu_casemap",
  "icu_locale_core",
+ "icu_plurals",
  "jiff",
  "libc",
  "lzma-rs",
  "png",
  "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
  "skyward-info",
@@ -2694,14 +2805,16 @@ dependencies = [
  "svgtypes",
  "syn 2.0.119",
  "tiny-skia",
+ "toml",
  "ttf-parser",
+ "unicode-script",
  "unicode-width",
  "vt100",
 ]
 
 [[package]]
 name = "skyward-vab"
-version = "0.3.1"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2716,6 +2829,16 @@ name = "smallvec"
 version = "1.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
+
+[[package]]
+name = "sntpc"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "294278b134cd7d06d7f22eca970aebe38707864c080f66547f9ad26327534af3"
+dependencies = [
+ "cfg-if",
+ "miniloop",
+]
 
 [[package]]
 name = "spin"
@@ -2762,6 +2885,27 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "strum"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd"
+dependencies = [
+ "strum_macros",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "subtle"
@@ -3020,6 +3164,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-script"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
+
+[[package]]
 name = "unicode-width"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3175,11 +3325,12 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.130"
+version = "0.2.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
+checksum = "9bb54f33acc68fd454578d9820b0bde1a1a3d17aa17bb7b6595806d02886d409"
 dependencies = [
  "cfg-if",
+ "once_cell",
  "rustversion",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
@@ -3187,9 +3338,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.130"
+version = "0.2.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
+checksum = "2e29d0c35b16e224a7eeb5cd2d25e3e1968fbd65604117b44d3b789d00ee8535"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -3197,9 +3348,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.130"
+version = "0.2.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
+checksum = "6f501a8bc3719dba86ef8ae4728879c08001bea749eb1333ac5b91e040e2a6b7"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -3210,9 +3361,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.130"
+version = "0.2.129"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
+checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
 ]
@@ -3465,6 +3616,7 @@ dependencies = [
  "displaydoc",
  "yoke",
  "zerofrom",
+ "zerovec",
 ]
 
 [[package]]

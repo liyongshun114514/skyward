@@ -244,7 +244,7 @@ fn unpack(e: &Entry, path: &Path) -> Result<()> {
 /// Give `path` itself, a link or not, `mtime` as the time it was last
 /// changed and read.
 fn set_time(path: &Path, mtime: u32) -> Result<()> {
-    let at = libc::timespec { tv_sec: mtime as libc::time_t, tv_nsec: 0 };
+    let at = libc::timespec { tv_sec: mtime as _, tv_nsec: 0 };
     let times = [at, at];
     if unsafe { libc::utimensat(libc::AT_FDCWD, c_path(path)?.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(std::io::Error::last_os_error()).context("give it its time");

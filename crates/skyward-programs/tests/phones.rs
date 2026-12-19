@@ -8,7 +8,7 @@ use skyward_config::Service;
 use skyward_programs::naming::{self, Does};
 use skyward_programs::phone::{Happens, Partition, Phone, PARTITIONS};
 use skyward_programs::script::{Socket, SocketKind};
-use skyward_programs::secure::{self, Started, Step};
+use skyward_programs::secure::{self, Driver, Started, Step};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -28,19 +28,27 @@ fn mounted(partition: &str) -> String {
 /// The phone `codename` names, as its stock build describes it, with the
 /// properties its bootloader and its build give.
 fn phone(codename: &str, properties: &[(&str, &str)]) -> Phone {
+    with_bundle(codename, properties, None)
+}
+
+/// That phone, with `bundle` as where a recovery has opened the libraries
+/// its partitions were built against.
+fn with_bundle(codename: &str, properties: &[(&str, &str)], bundle: Option<&Path>) -> Phone {
     let at = described(codename);
     let partitions = PARTITIONS.iter().map(|name| Partition { name: name.to_string(), mounted: mounted(name).into(), at: at.join(name) }).collect();
     let properties: HashMap<String, String> = properties.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-    Phone::read(partitions, properties).unwrap()
+    Phone::read(partitions, properties, bundle).unwrap()
 }
 
-/// The steps, each as the name of the program's file, or as the secure
-/// element service where the recovery serves it.
+/// The steps, each as the name of the program's file, as the module of
+/// the driver loaded, or as the secure element service where the recovery
+/// serves it.
 fn names(steps: &[Step]) -> Vec<&str> {
     steps
         .iter()
         .map(|step| match step {
             Step::Start(started) => started.service.path.rsplit('/').next().unwrap(),
+            Step::Drive(driver) => driver.module,
             Step::ServeElements => "(the secure element service)",
         })
         .collect()
@@ -52,7 +60,7 @@ fn strings(words: &[&str]) -> Vec<String> {
 
 /// The folders a program finds its libraries in, by the partition it is
 /// on.
-const ON_VENDOR: [&str; 3] = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw"];
+const ON_VENDOR: [&str; 5] = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"];
 const ON_ODM: [&str; 7] = ["/system/lib64", "/vendor/lib64", "/odm/lib64", "/vendor/lib64/hw", "/odm/lib64/hw", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"];
 const ON_SYSTEM: [&str; 3] = ["/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64", "/mnt/system_ext/lib64"];
 
@@ -111,17 +119,21 @@ fn builds(codename: &str, partition: &str) -> Vec<String> {
 /// recovery asks, whichever build of the hardware the phone is: the odm
 /// partition's description is the one named after the phone where it has
 /// one, and the vendor partition's any of those it carries. A phone with a
-/// weaver starts what the weaver goes through before it. No service is
-/// told of as registered by two programs, all the phone describes reads
-/// back from the description written of it for the service directory, what
-/// the programs register among it, and every account a program runs as or
-/// is handed a socket of is one the phone's own lists of accounts give a
-/// number.
+/// weaver starts what the weaver goes through before it, and one whose
+/// weaver is NXP's, whose secure element is in its NFC controller, loads
+/// the controller's driver right before the secure element's own service,
+/// which opens the node the driver makes; no other phone loads a driver.
+/// No service is told of as registered by two programs, all the phone
+/// describes reads back from the description written of it for the service
+/// directory, what the programs register among it, and every account a
+/// program runs as or is handed a socket of is one the phone's own lists
+/// of accounts give a number.
 #[test]
 fn every_phone_names_one_program_for_each_service() {
     let mut codenames: Vec<String> = std::fs::read_dir(described("")).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
     codenames.sort();
     assert!(codenames.len() >= 21, "the phones described are {codenames:?}");
+    let mut with_nxp_s_weaver: Vec<&str> = Vec::new();
     for codename in &codenames {
         let mut vendor = builds(codename, "vendor");
         if vendor.is_empty() {
@@ -152,6 +164,16 @@ fn every_phone_names_one_program_for_each_service() {
         if let Some(weaver) = steps.iter().position(|name| name.contains("weaver-service")) {
             assert!(weaver > 0 && (steps[weaver - 1].contains("secure_element") || steps[weaver - 1] == "(the secure element service)"), "{codename}: {steps:?}");
         }
+        let drivers: Vec<(usize, &Driver)> = first.iter().enumerate().filter_map(|(at, step)| if let Step::Drive(driver) = step { Some((at, driver)) } else { None }).collect();
+        match steps.iter().any(|name| name.ends_with("weaver-service.nxp-qti")) {
+            true => {
+                let [(at, driver)] = drivers[..] else { panic!("{codename} loads one driver: {steps:?}") };
+                assert_eq!(*driver, Driver { module: "nxp-nci", node: "/dev/nq-nci" }, "{codename}");
+                assert!(steps[at + 1].contains("secure_element"), "{codename}: {steps:?}");
+                with_nxp_s_weaver.push(codename);
+            }
+            false => assert!(drivers.is_empty(), "{codename}: {steps:?}"),
+        }
         let lists: Vec<String> = ["vendor/etc/passwd", "odm/etc/passwd", "vendor/etc/group", "odm/etc/group"].iter().map(|list| described(codename).join(list).to_string_lossy().into_owned()).collect();
         let known = skyward_sys::ueventd::accounts(&lists.iter().map(String::as_str).collect::<Vec<_>>());
         let mut registered: Vec<&String> = Vec::new();
@@ -172,6 +194,7 @@ fn every_phone_names_one_program_for_each_service() {
         }
         println!("{codename}: {}", steps.join(", "));
     }
+    assert_eq!(with_nxp_s_weaver, ["annibale", "athens", "aurora", "byron", "houji", "miro", "myron", "pandora", "popsicle", "shennong", "warsaw", "zorn"]);
 }
 
 /// The 17 Ultra in the build whose weaver is Goodix's, which goes through
@@ -281,6 +304,37 @@ fn ishtar_s_programs_are_found_as_they_were_started_on_the_phone_and_its_opener_
     assert_eq!(steps.len(), found.len(), "a phone without a weaver");
 }
 
+/// The K60 Pro, a phone of the 13 Ultra's chip and year: it starts the
+/// programs the 13 Ultra does, each as the 13 Ultra's init has it.
+#[test]
+fn socrates_s_programs_are_the_13_ultra_s() {
+    let found = |codename: &str| {
+        let properties = [("ro.boot.hardware", "qcom"), ("ro.boot.product.vendor.sku", "kalama"), ("ro.boot.product.hardware.sku", codename)];
+        let steps = secure::steps(&phone(codename, &properties)).unwrap();
+        secure::programs(&steps).into_iter().cloned().collect::<Vec<Started>>()
+    };
+    assert_eq!(found("socrates"), found("ishtar"));
+}
+
+/// A phone that carries the libraries its partitions were built against
+/// as a bundle of their own. A program on the vendor partition looks in
+/// the bundle after its partition's folders and before the installed
+/// system's, which has libraries under the same names built for its own
+/// programs; the installed system's own program looks in the bundle last.
+#[test]
+fn ishtar_s_programs_look_in_its_bundle_before_the_installed_system_s_folders() {
+    let properties = [("ro.boot.hardware", "qcom"), ("ro.boot.product.vendor.sku", "kalama"), ("ro.boot.product.hardware.sku", "ishtar")];
+    let bundle = "/apex/com.android.vndk.v33/lib64";
+    let steps = secure::steps(&with_bundle("ishtar", &properties, Some(Path::new(bundle)))).unwrap();
+    let found = secure::programs(&steps);
+    let libraries = |path: &str| &found.iter().find(|s| s.service.path == path).unwrap_or_else(|| panic!("{path} is started")).service.libraries;
+    assert_eq!(
+        *libraries("/vendor/bin/hw/android.hardware.security.keymint-service-qti"),
+        ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw", bundle, "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"]
+    );
+    assert_eq!(*libraries("/mnt/system_ext/bin/hwservicemanager"), ["/mnt/system/system/lib64/bootstrap", "/mnt/system/system/lib64", "/mnt/system_ext/lib64", bundle]);
+}
+
 /// A phone whose weaver's secure element is behind a service of its own,
 /// and whose credential service is told of in the description its whole
 /// vendor partition shares, which tells of nothing else it registers.
@@ -348,7 +402,7 @@ fn a_program_its_partition_does_not_carry_is_not_one_the_phone_runs() {
     std::fs::write(vendor.join("bin/there"), b"").unwrap();
     std::fs::write(odm.join("bin/linked"), b"").unwrap();
     let partitions = vec![Partition { name: "vendor".into(), mounted: "/vendor".into(), at: vendor }, Partition { name: "odm".into(), mounted: "/odm".into(), at: odm }];
-    let phone = Phone::read(partitions, HashMap::new()).unwrap();
+    let phone = Phone::read(partitions, HashMap::new(), None).unwrap();
     let runs = |name: &str| phone.runs(phone.programs.iter().find(|p| p.name == name).unwrap());
     assert_eq!(runs("there"), Happens::Yes);
     assert_eq!(runs("gone"), Happens::No);

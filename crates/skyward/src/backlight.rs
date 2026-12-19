@@ -32,6 +32,7 @@ impl Backlight {
         Ok(Self { path: dir.join("brightness"), top, level })
     }
 
+    #[cfg(test)]
     pub(crate) fn unavailable() -> Self {
         Self { path: PathBuf::new(), top: 0, level: 1 }
     }
