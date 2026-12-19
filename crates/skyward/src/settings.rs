@@ -14,6 +14,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Settings and saved WLAN records share the same mount; keep their
 /// writable windows from ending under one another.
@@ -27,6 +28,9 @@ const FILE: &str = "/metadata/skyward/settings.json";
 const NETWORKS: &str = "/metadata/skyward/networks.json";
 #[path = "remembered.rs"]
 mod remembered;
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod tests;
 
 pub fn legacy_networks() -> Result<SavedNetworks> {
     with_metadata(|| remembered::import(Path::new(remembered::FILE)))
@@ -38,54 +42,30 @@ const NETWORKS_MODE: u32 = 0o600;
 /// cannot be read, as with /metadata damaged, so why goes to the kernel
 /// log.
 pub fn read() -> Result<Kept> {
-    match with_metadata(read_file) {
-        Ok(kept) => Ok(kept),
-        Err(e) => {
-            skyward_sys::kmsg(&format!("the settings were not read: {e:#}"))?;
-            Ok(Kept::Unreadable)
-        }
-    }
+    Ok(kept(FILE, with_metadata(|| read_record(FILE, Settings::read))))
 }
 
-fn read_file() -> Result<Kept> {
-    match fs::read_to_string(FILE) {
-        Ok(text) => match Settings::read(&text) {
-            Ok(settings) => Ok(Kept::Held(Box::new(settings))),
-            Err(e) => {
-                skyward_sys::kmsg(&format!("{FILE} does not read as settings, and is written afresh: {e:#}"))?;
-                Ok(Kept::Nothing)
-            }
-        },
+fn kept<T>(file: &str, result: Result<Kept<T>>) -> Kept<T> {
+    result.unwrap_or_else(|e| {
+        // A parser error may quote part of a network record. Log only the context.
+        let _ = skyward_sys::kmsg(&format!("{file} unreadable; leaving it alone: {e}"));
+        Kept::Unreadable
+    })
+}
+
+// Only a missing file on a mounted filesystem permits initialising a new
+// record. A failed read or parse leaves the Keeper disabled for this boot.
+fn read_record<T>(file: &str, parse: impl FnOnce(&str) -> Result<T>) -> Result<Kept<T>> {
+    match fs::read_to_string(file) {
+        Ok(text) => Ok(Kept::Held(Box::new(parse(&text).with_context(|| format!("parse {file}"))?))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Kept::Nothing),
-        Err(e) => Err(e).with_context(|| format!("read {FILE}")),
+        Err(e) => Err(e).with_context(|| format!("read {file}")),
     }
 }
 
 /// What the file of networks holds, read as the settings are.
 pub fn read_networks() -> Result<Kept<SavedNetworks>> {
-    match with_metadata(read_networks_file) {
-        Ok(kept) => Ok(kept),
-        Err(e) => {
-            skyward_sys::kmsg(&format!("the networks kept were not read: {e:#}"))?;
-            Ok(Kept::Unreadable)
-        }
-    }
-}
-
-fn read_networks_file() -> Result<Kept<SavedNetworks>> {
-    match fs::read_to_string(NETWORKS) {
-        Ok(text) => match SavedNetworks::read(&text) {
-            Ok(networks) => Ok(Kept::Held(Box::new(networks))),
-            Err(e) => {
-                skyward_sys::kmsg(&format!("{NETWORKS} does not read as networks, and is written afresh: {e:#}"))?;
-                Ok(Kept::Nothing)
-            }
-        },
-        // A file is written even with no network to keep, so that one
-        // missing later tells of a /metadata made afresh.
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Kept::Nothing),
-        Err(e) => Err(e).with_context(|| format!("read {NETWORKS}")),
-    }
+    Ok(kept(NETWORKS, with_metadata(|| read_record(NETWORKS, SavedNetworks::read))))
 }
 
 /// Write `settings` whole: into a file beside theirs, flushed, then moved
@@ -150,11 +130,54 @@ fn write_file(file: &str, text: &str, mode: Option<u32>) -> Result<()> {
 fn with_metadata<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     let _access = METADATA_ACCESS.lock().unwrap_or_else(|held| held.into_inner());
     let at = Path::new(METADATA);
-    if mount::is_mount_point(at)? {
-        return work();
-    }
-    mount::mount_ro(&Path::new(skyward_block::BY_NAME).join("metadata"), at)?;
+    let start = Instant::now();
+    let owned = acquire_metadata(
+        || mount::is_mount_point(at),
+        || mount::mount_ro(&Path::new(skyward_block::BY_NAME).join("metadata"), at),
+        || start.elapsed(),
+        std::thread::sleep,
+    )?;
     let done = work();
-    mount::umount(at)?;
+    if owned {
+        mount::umount(at)?;
+    }
     done
+}
+
+// The by-name link can appear after the recovery starts. Retry only the
+// mount, never the work (which could already have written a file).
+fn acquire_metadata(
+    mut mounted: impl FnMut() -> Result<bool>,
+    mut mount_ro: impl FnMut() -> Result<&'static str>,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> Result<bool> {
+    const LIMIT: Duration = Duration::from_secs(5);
+    const STEP: Duration = Duration::from_millis(100);
+    let mut retries = 0;
+    loop {
+        let result = if mounted()? { Ok(None) } else { mount_ro().map(Some) };
+        match result {
+            Ok(fs) => {
+                if retries > 0 {
+                    crate::bootlog::line(format!("{METADATA} ready ({}) after {retries} retries, {} ms", fs.unwrap_or("already mounted"), elapsed().as_millis()));
+                }
+                return Ok(fs.is_some());
+            }
+            Err(e) => {
+                let transient = e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(io.kind(), ErrorKind::NotFound | ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::ResourceBusy)
+                });
+                if !transient || elapsed() >= LIMIT {
+                    crate::bootlog::line(format!("{METADATA} mount failed after {retries} retries, {} ms: {e:#}", elapsed().as_millis()));
+                    return Err(e);
+                }
+                if retries == 0 {
+                    crate::bootlog::line(format!("{METADATA} not ready, retrying for up to 5 s: {e:#}"));
+                }
+                sleep(STEP.min(LIMIT.saturating_sub(elapsed())));
+                retries += 1;
+            }
+        }
+    }
 }
