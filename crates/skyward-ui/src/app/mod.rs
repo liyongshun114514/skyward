@@ -933,11 +933,8 @@ const DIM_CEILING: f32 = 0.05;
 /// maximum: some 10 nits where that maximum is 500, five times the dimmest
 /// the phone's own system goes, so the pages read in a lit room as well.
 const MIN_BRIGHTNESS: f32 = 0.02;
-/// The brightness a recovery starts with, as a share of the panel's normal
-/// maximum: 80 nits where that maximum is 500, the white the sRGB standard
-/// sets a display to, and about what white paper gives off under the 300
-/// lux of a lit room.
-pub const START_BRIGHTNESS: f32 = 0.16;
+/// PLK110: 70% of the panel's normal maximum, below the HBM range.
+pub const START_BRIGHTNESS: f32 = 0.7;
 /// How much of a slider's span a volume key moves it.
 const SLIDER_STEP: f32 = 0.1;
 /// Where the strength slider starts: one step of the keys from its left

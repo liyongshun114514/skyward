@@ -1164,7 +1164,7 @@ pub fn splash(font: &Path, mono: &Path, kept: &Kept) -> Result<Option<KmsSurface
     let fonts = Fonts::load(font, 0, mono)?;
     let mut surface = KmsSurface::open("/dev/dri/card0")?;
     let settings = kept.held();
-    let brightness = settings.map_or(0.7, |s| s.brightness).clamp(0.0, 1.0);
+    let brightness = settings.map(|s| s.brightness).filter(|v| (0.0..=1.0).contains(v)).unwrap_or(skyward_ui::app::START_BRIGHTNESS);
     let dark = settings.is_some_and(|s| s.dark);
     if let Ok(mut backlight) = Backlight::open()
         && let Err(e) = backlight.show(Some(brightness))
