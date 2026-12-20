@@ -1,0 +1,49 @@
+name: PLK110 recovery
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: PLK110 build number
+        required: true
+        default: '26'
+        type: string
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Verify local stock input or download from configured HTTPS URL
+        env:
+          STOCK_URL: ${{ secrets.PLK110_STOCK_URL }}
+          NUMBER: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          [[ "$NUMBER" =~ ^[1-9][0-9]{0,5}$ ]]
+          [[ "$STOCK_URL" == https://* ]]
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 104857600 "$STOCK_URL" -o stock.img
+          echo 'cd7889b6fd2b5e8298e232ee900f0388b3a0396690b44d5cd907a8cb793de0ec  stock.img' | sha256sum -c -
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          echo "SKYWARD_BUILD_VERSION=$VERSION-plk110.$NUMBER" >> "$GITHUB_ENV"
+          sudo apt-get update -qq && sudo apt-get install -y lz4
+      - name: Build and pack
+        run: |
+          set -euo pipefail
+          cargo ndk -t arm64-v8a --platform 35 build --release --locked -p skyward
+          RUSTFLAGS='-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384' cargo ndk -t arm64-v8a --platform 35 build --release --locked -p skyward-system-init --target-dir target/system-init
+          cargo build --release --locked -p skyward-pack
+          mkdir -p dist .plk-tools
+          cp tools/plk110-lz4.py .plk-tools/lz4 && chmod +x .plk-tools/lz4
+          export PLK_LZ4=$(command -v lz4)
+          export PATH="$PWD/.plk-tools:$PATH"
+          xz -9 -c resources/fonts/MiSansVF.ttf > full.xz
+          name="skyward-v${SKYWARD_BUILD_VERSION}-plk110-OOS17"
+          target/release/skyward-pack recovery --stock stock.img --binary target/aarch64-linux-android/release/skyward --system-init target/system-init/aarch64-linux-android/release/system-init --config devices/plk110.toml --font full.xz --mono resources/fonts/KirkMono-Regular.ttf --mono-license resources/fonts/KirkMono-OFL.txt --omit-oplus-ui --out "dist/$name.img"
+          target/release/skyward-pack cat "dist/$name.img" system/bin/recovery | cmp - target/aarch64-linux-android/release/skyward
+          cd dist && zip "$name.zip" "$name.img" && sha256sum *.img *.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PLK110
+          path: dist/

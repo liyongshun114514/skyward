@@ -593,6 +593,62 @@ pub fn flash<R: Read + Seek>(image: &mut R, len: u64, devices: &[PathBuf], progr
     write(image, &Layout::whole(len), devices, true, progress)
 }
 
+/// Restore every original mark even if a later partition could not be
+/// prepared, the write or readback failed, or a callback unwound.
+#[cfg(any(target_os = "android", test))]
+fn while_writable(
+    devices: &[PathBuf],
+    marked: impl Fn(&Path) -> Result<bool>,
+    set: impl Fn(&Path, bool) -> Result<()>,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    struct Guard<'a, F: Fn(&Path, bool) -> Result<()>> {
+        paths: Vec<&'a Path>,
+        set: F,
+    }
+    impl<F: Fn(&Path, bool) -> Result<()>> Drop for Guard<'_, F> {
+        fn drop(&mut self) {
+            for path in self.paths.iter().rev() {
+                let _ = (self.set)(path, true);
+            }
+        }
+    }
+    let mut guard = Guard { paths: Vec::with_capacity(devices.len()), set };
+    let mut outcome = (|| {
+        for path in devices {
+            if marked(path)? {
+                (guard.set)(path, false)?;
+                guard.paths.push(path);
+            }
+        }
+        write()
+    })();
+    while let Some(path) = guard.paths.pop() {
+        if let Err(e) = (guard.set)(path, true) {
+            let why = format!("failed to restore {} read-only: {e:#}", path.display());
+            let _ = skyward_sys::kmsg(&why);
+            outcome = match outcome {
+                Ok(()) => Err(anyhow::anyhow!(why)),
+                Err(previous) => Err(previous.context(why)),
+            };
+        }
+    }
+    outcome
+}
+
+/// Write and verify recovery with temporary write access on Android.
+pub fn flash_unmarked<R: Read + Seek>(image: &mut R, len: u64, devices: &[PathBuf], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+    #[cfg(target_os = "android")]
+    return while_writable(
+        devices,
+        |p| skyward_block::read_only(p),
+        |p, mark| skyward_block::set_read_only(p, mark),
+        || flash(image, len, devices, progress),
+    );
+    #[cfg(not(target_os = "android"))]
+    flash(image, len, devices, progress)
+}
+
 /// Write what `layout` lays out of the file `image` to all of `devices`
 /// in one pass, then read each back and compare; what a sparse image
 /// leaves out stays as the partition has it. With `footer`, an image that
@@ -731,7 +787,17 @@ pub(crate) mod samples {
     /// Skyward's recovery for the phone `codename` names, its device
     /// configuration naming it.
     pub fn skyward_for(codename: &str) -> Vec<u8> {
-        let config = format!("[device]\ncodename = \"{codename}\"\n");
+        skyward_named(codename, &[])
+    }
+
+    /// Skyward's recovery for the phone `codename` names, its device
+    /// configuration giving the other names `aliases` as well.
+    pub fn skyward_named(codename: &str, aliases: &[&str]) -> Vec<u8> {
+        let aliases = match aliases {
+            [] => String::new(),
+            names => format!("aliases = [{}]\n", names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ")),
+        };
+        let config = format!("[device]\ncodename = \"{codename}\"\n{aliases}");
         let mut out = Vec::new();
         for (name, data) in [("init", &b""[..]), ("system/bin/recovery", b""), ("skyward/device.toml", config.as_bytes())] {
             let mut entry = cpio::NewcBuilder::new(name).mode(0o100644).write(out, data.len() as u32);
@@ -744,7 +810,7 @@ pub(crate) mod samples {
 
 #[cfg(test)]
 mod tests {
-    use super::samples::{archive, boot_image, lz4_legacy, recovery, skyward_for};
+    use super::samples::{archive, boot_image, lz4_legacy, recovery, skyward_for, skyward_named};
     use super::*;
     use abootimg_oxide::binrw::BinWrite;
     use abootimg_oxide::VendorHeaderV4;
@@ -792,9 +858,39 @@ mod tests {
     }
 
     #[test]
+    fn temporary_writes_restore_all_marks_even_on_errors() {
+        use std::cell::RefCell;
+        let devices = [PathBuf::from("a"), PathBuf::from("rw"), PathBuf::from("b")];
+        for failure in ["none", "probe", "prepare", "write", "restore"] {
+            let calls = RefCell::new(Vec::new());
+            let result = while_writable(&devices, |p| {
+                ensure!(p != devices[2] || failure != "probe", "probe");
+                Ok(p != devices[1])
+            }, |p, mark| {
+                ensure!(p != devices[2] || mark || failure != "prepare", "prepare");
+                calls.borrow_mut().push((p.to_owned(), mark));
+                ensure!(p != devices[2] || !mark || failure != "restore", "restore");
+                Ok(())
+            }, || {
+                ensure!(failure != "write", "write");
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), failure == "none");
+            let mut expected = vec![(devices[0].clone(), false)];
+            if !matches!(failure, "probe" | "prepare") {
+                expected.extend([(devices[2].clone(), false), (devices[2].clone(), true)]);
+            }
+            expected.push((devices[0].clone(), true));
+            assert_eq!(calls.into_inner(), expected);
+        }
+    }
+
+    #[test]
     fn skyward_carries_its_device_configuration() {
         let config = device_config(&mut Cursor::new(skyward_for("ishtar"))).unwrap().expect("Skyward carries one");
         assert_eq!(config, b"[device]\ncodename = \"ishtar\"\n");
+        let named = device_config(&mut Cursor::new(skyward_named("hummer", &["OP60EBL1"]))).unwrap().expect("Skyward carries one");
+        assert_eq!(named, b"[device]\ncodename = \"hummer\"\naliases = [\"OP60EBL1\"]\n", "the other names the phone's builds give it");
         assert!(is_skyward(&mut Cursor::new(skyward_for("ishtar"))).unwrap());
         assert_eq!(device_config(&mut Cursor::new(recovery(false))).unwrap(), None);
     }

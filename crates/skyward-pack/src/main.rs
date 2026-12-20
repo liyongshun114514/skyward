@@ -144,10 +144,22 @@ fn main() -> Result<()> {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
-            skyward_config::DeviceConfig::load(&config)?;
+            let device = skyward_config::DeviceConfig::load(&config)?;
             rd.replace(paths::RECOVERY, read(&binary)?)?;
             if omit_oplus_ui {
                 rd.entries.retain(|e| e.name != "res/OplusOS" && !e.name.starts_with("res/OplusOS/"));
+            }
+            // Some phones' init starts a recovery program of the maker's
+            // beside the recovery service, which waits for a recovery that
+            // is not this one, and reboots the phone when the minutes it
+            // counts run out: init leaves it out where the configuration
+            // names it.
+            if let Some(name) = &device.recovery.supervisor {
+                let rc = String::from_utf8(rd.find(INIT_RC).with_context(|| format!("{INIT_RC} is not in the ramdisk"))?.data.clone())
+                    .with_context(|| format!("{INIT_RC} is not text"))?;
+                let (left_out, found) = without_phoenix(&rc);
+                ensure!(found, "{INIT_RC} starts no service named {name}");
+                rd.replace(INIT_RC, left_out.into_bytes())?;
             }
             // Install scripts look for the commands a stock recovery lacks
             // among its programs, and its unzip there too, a link to ziptool
@@ -202,6 +214,9 @@ fn main() -> Result<()> {
 
 /// The partition a recovery is made on, as a full update package names it.
 const RECOVERY: &str = "recovery";
+
+/// The init rules a stock recovery's ramdisk starts its programs by.
+const INIT_RC: &str = "system/etc/init/hw/init.rc";
 
 /// Take the recovery partition out of the stock build's full update package
 /// on its server, reading only what that partition takes of it, and write it
@@ -267,6 +282,33 @@ const TASK_PROFILES: &[u8] = include_bytes!("task_profiles.json");
 /// alone, which a stock recovery does not offer.
 const MTP_RC: &[u8] = include_bytes!("mtp.rc");
 
+/// Remove only the stock PLK110 watchdog, never a similarly named service
+/// or a different executable. Reject missing or ambiguous declarations.
+fn without_phoenix(rc: &str) -> (String, bool) {
+    const NAME: &str = "phoenix_recovery";
+    let mut out = String::with_capacity(rc.len());
+    let mut found = false;
+    let mut own = false;
+    for line in rc.split_inclusive('\n') {
+        let words: Vec<_> = line.split_ascii_whitespace().take_while(|w| !w.starts_with('#')).collect();
+        match words.as_slice() {
+            ["service", NAME, "/system/bin/phoenix_recovery"] if !found => {
+                found = true;
+                own = true;
+            }
+            ["service", NAME, ..] => return (rc.to_owned(), false),
+            ["service" | "on" | "import", ..] => own = false,
+            _ => {}
+        }
+        let called = matches!(words.as_slice(), ["start" | "stop" | "restart", NAME]);
+        if called || (own && !words.is_empty()) {
+            out.push_str("# ");
+        }
+        out.push_str(line);
+    }
+    if found { (out, true) } else { (rc.to_owned(), false) }
+}
+
 /// A property file without the lines that set any of `names`.
 fn without(props: &[u8], names: &[&str]) -> Vec<u8> {
     let mut out = Vec::with_capacity(props.len());
@@ -316,6 +358,42 @@ fn list(image: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phones_own_recovery_is_left_out_of_init() {
+        let rc = "\
+on boot
+    class_start default
+    start phoenix_recovery
+
+service recovery /system/bin/recovery
+    socket recovery stream 422 system system
+    user root
+
+service phoenix_recovery /system/bin/phoenix_recovery
+    critical
+    user root
+
+service adbd /system/bin/adbd --device_banner=recovery
+    user root
+";
+        let (left_out, found) = without_phoenix(rc);
+        assert!(found, "the service is declared");
+        assert!(left_out.contains("# service phoenix_recovery /system/bin/phoenix_recovery"), "{left_out}");
+        assert!(left_out.contains("#     critical"), "the options under it are left out with it");
+        assert!(left_out.contains("#     start phoenix_recovery"), "so is the command that starts it");
+        assert!(left_out.contains("\nservice recovery /system/bin/recovery\n"), "the recovery service itself stays");
+        assert!(left_out.contains("\nservice adbd /system/bin/adbd"), "the block ends where the next service begins");
+        assert!(!left_out.contains("\nservice phoenix_recovery"), "nothing of it is left to start");
+        for wrong in [rc.replace("/system/bin/phoenix_recovery", "/system/bin/other"), rc.repeat(2), "on boot\n    start phoenix_recovery\n".to_string()] {
+            assert_eq!(without_phoenix(&wrong), (wrong, false));
+        }
+        let other = "  service phoenix_recovery_ext /bin/x\n    user root\non late-init\n    start phoenix_recovery_ext\n    restart recovery\n";
+        let both = format!("{rc}{other}    stop\tphoenix_recovery # exact\n");
+        let result = without_phoenix(&both).0;
+        assert!(result.contains(other));
+        assert!(result.ends_with("#     stop\tphoenix_recovery # exact\n"));
+    }
 
     #[test]
     fn the_lines_that_set_a_name_are_the_only_ones_left_out() {

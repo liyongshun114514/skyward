@@ -13,6 +13,24 @@ pub enum Slider {
     Vibration,
 }
 
+impl Slider {
+    /// The slider's name on the control centre.
+    pub fn name(self) -> Text {
+        match self {
+            Slider::Brightness => texts::settings::BRIGHTNESS,
+            Slider::Vibration => texts::settings::VIBRATION_INTENSITY,
+        }
+    }
+
+    /// How far the slider stands, as a share of its span.
+    pub fn level(self, s: &State) -> f32 {
+        match self {
+            Slider::Brightness => slider_place(s.brightness),
+            Slider::Vibration => s.vibration,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
     Vibrate,

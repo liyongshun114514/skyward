@@ -1,5 +1,5 @@
 //! Opt-in release test. Never point the writer at a real device.
-use skyward_install::upgrade;
+use skyward_install::{PhoneCheck, upgrade};
 use skyward_vab::Slot;
 use std::{env, fs, path::PathBuf};
 
@@ -9,8 +9,9 @@ fn release_roundtrip() -> anyhow::Result<()> {
     let input = |k| PathBuf::from(env::var_os(k).expect("release input"));
     let img = upgrade::unzip(&input("PLK_ZIP"))?;
     assert_eq!(img.len(), 104857600);
-    upgrade::check(&img, "plk110")?;
-    assert!(upgrade::check(&img, "wrong-device").is_err());
+    let phone = PhoneCheck::Named(skyward_config::PLK110_NAMES.map(String::from).to_vec());
+    upgrade::check(&img, &phone)?;
+    assert!(upgrade::check(&img, &PhoneCheck::Named(vec!["wrong-device".into()])).is_err());
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
     let a = dir.join("recovery_a");

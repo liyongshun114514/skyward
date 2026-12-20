@@ -34,6 +34,10 @@ pub struct Installed {
     /// ro.build.version.release.
     pub android: String,
     pub unlocked: bool,
+    /// ro.build.version.ota, the maker's own name for the build, such as
+    /// PKX110_11.F.18_2180_202611110041; none where the system says none.
+    /// The ColorOS server is asked by it, where MIUI knows the version.
+    pub ota: Option<String>,
 }
 
 impl Installed {
@@ -198,7 +202,7 @@ mod tests {
     use super::*;
 
     fn thirteen_ultra() -> Installed {
-        Installed { device: "ishtar".into(), version: "OS3.0.306.0.WMACNXM".into(), android: "16".into(), unlocked: true }
+        Installed { device: "ishtar".into(), version: "OS3.0.306.0.WMACNXM".into(), android: "16".into(), unlocked: true, ota: None }
     }
 
     #[test]

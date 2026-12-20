@@ -110,6 +110,16 @@ impl App {
         self.state.pattern.clear();
         self.state.turned_down = None;
         self.pattern_wipe = None;
+        if waiting.is_none() && self.screen() == Screen::Decrypt && let Some(after) = self.state.decrypt_after.take() {
+            self.leave(true);
+            if self.stack.len() > 1 {
+                self.stack.pop();
+            } else {
+                *self.top_mut() = (Screen::Home, 0.0, Focus::Unset);
+            }
+            self.settle_page();
+            self.open(after);
+        }
         self.refresh();
     }
 

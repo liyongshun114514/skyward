@@ -177,6 +177,13 @@ pub struct State {
     /// of the drive.
     pub usb_drive: Option<UsbDrive>,
     pub drive: Folder,
+    /// Whether the virtual SD card is mounted, and the folder of it a file
+    /// to install is chosen in, its path from the top of the card.
+    pub virtual_sd: bool,
+    pub card: Folder,
+    /// Free bytes on the virtual SD card, as the phone's own storage counts
+    /// them, while the card is mounted.
+    pub virtual_sd_free: Option<u64>,
     /// The entry the file page describes.
     pub file: Option<FileRow>,
     pub fastboot: Fastboot,
@@ -221,6 +228,18 @@ pub struct State {
     pub fs_action: FsAction,
     /// Work on whole partitions under way, or how it last ended.
     pub part_work: Option<PartWork>,
+    /// The root solution the installed system runs and the modules it
+    /// serves, as the runtime last read them, or why it could not; none
+    /// until it has.
+    pub modules: Option<Result<Store, String>>,
+    /// What a place is opened to choose, for the install page's package or
+    /// for the modules page's zip.
+    pub choosing: Wanted,
+    /// Installing a module from a zip under way, or how that last ended.
+    pub module_job: Option<ModuleJob>,
+    /// The page asked for while the data partition was closed, which opens
+    /// once the partition has: the modules page, which is read from it.
+    pub decrypt_after: Option<Screen>,
     /// Where an update the system installed stands, as the runtime last
     /// read it.
     pub update: Standing,
@@ -245,6 +264,9 @@ pub struct State {
     /// the one being joined or the runtime has yet to tell of it; no other
     /// is joined by itself meanwhile.
     pub asked_join: Option<AskedJoin>,
+    /// The browser: how far its runtime has come, the page it shows, the
+    /// address typed, and what it downloaded.
+    pub browser: BrowserState,
     /// The network the password page is for, and what is typed there.
     pub joining: Option<Network>,
     /// The network the details page is of, as it was found.
@@ -258,6 +280,9 @@ pub struct State {
     /// The phone maker's update server is known, and the update page asks
     /// it.
     pub update_server: bool,
+    /// Where a computer reaches the phone's storage over FTP, once a
+    /// network is joined: shown on the advanced page.
+    pub file_server: Option<String>,
     pub check: Check,
     pub have: Have,
     /// Downloading the newest system's full package, or how that last
@@ -340,6 +365,9 @@ impl Default for State {
             storage: Folder::new(""),
             usb_drive: None,
             drive: Folder::new(""),
+            virtual_sd: false,
+            card: Folder::new(""),
+            virtual_sd_free: None,
             file: None,
             fastboot: Fastboot { running: false, link: UsbLink::Unplugged },
             erase: Erase::default(),
@@ -358,6 +386,10 @@ impl Default for State {
             fs_chosen: 0,
             fs_action: FsAction::Repair,
             part_work: None,
+            modules: None,
+            choosing: Wanted::Package,
+            module_job: None,
+            decrypt_after: None,
             update: Standing::None,
             wlan: None,
             wlan_on: false,
@@ -367,12 +399,14 @@ impl Default for State {
             saved: SavedNetworks::default(),
             left: Vec::new(),
             asked_join: None,
+            browser: BrowserState::default(),
             joining: None,
             details: None,
             adding: None,
             password: Line::default(),
             show_password: false,
             update_server: false,
+            file_server: None,
             check: Check::Idle,
             have: Have::Nothing,
             download: None,
@@ -474,6 +508,7 @@ impl State {
             Screen::Files => &self.files,
             Screen::Choose(Place::Storage) => &self.storage,
             Screen::Choose(Place::UsbDrive) => &self.drive,
+            Screen::Choose(Place::VirtualSd) => &self.card,
             other => unreachable!("{other:?} lists no folder"),
         }
     }
@@ -483,16 +518,19 @@ impl State {
             Screen::Files => &mut self.files,
             Screen::Choose(Place::Storage) => &mut self.storage,
             Screen::Choose(Place::UsbDrive) => &mut self.drive,
+            Screen::Choose(Place::VirtualSd) => &mut self.card,
             other => unreachable!("{other:?} lists no folder"),
         }
     }
 
     /// Whether the files of `place` can be read: internal storage once it
-    /// is open, a USB drive once the runtime shows it.
+    /// is open, a USB drive once the runtime shows it, the virtual SD card
+    /// once the runtime has it mounted.
     pub fn place_open(&self, place: Place) -> bool {
         match place {
             Place::Storage => self.data.storage_open(),
             Place::UsbDrive => self.usb_drive == Some(UsbDrive::Shown),
+            Place::VirtualSd => self.virtual_sd,
         }
     }
 
@@ -546,11 +584,12 @@ impl State {
     }
 
     /// Whether the phone has the page `screen`: the WLAN page where the
-    /// recovery brings the phone's WLAN up, and updating Skyward where the
-    /// phone also keeps its recovery in a partition of each slot.
+    /// recovery brings the phone's WLAN up, the browser it is reached over
+    /// where that is, and updating Skyward where the phone also keeps its
+    /// recovery in a partition of each slot.
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
-            Screen::Wlan => self.wlan.is_some(),
+            Screen::Wlan | Screen::Browser => self.wlan.is_some(),
             Screen::SkywardUpdate => self.wlan.is_some() && self.recovery_partitions,
             Screen::Systems => self.dual_boot,
             _ => true,

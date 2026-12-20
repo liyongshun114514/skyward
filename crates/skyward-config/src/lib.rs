@@ -86,9 +86,24 @@ pub struct DeviceConfig {
     /// whose server the recovery knows.
     #[serde(default)]
     pub update: Option<Update>,
+    /// The phone's own recovery, on phones whose recovery is not Android's.
+    #[serde(default)]
+    pub recovery: Recovery,
     /// The stock build the recovery is made on.
     #[serde(default)]
     pub stock: Option<Stock>,
+}
+
+/// The phone's own recovery, on phones whose recovery is not Android's: a
+/// program of the maker's that its init starts beside the recovery service,
+/// which watches the recovery through files of its own and restarts the
+/// phone when the minutes it counts run out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Recovery {
+    /// The service init starts it as, which the packed recovery's init
+    /// leaves out: it waits for a recovery that is not this one.
+    #[serde(default)]
+    pub supervisor: Option<String>,
 }
 
 /// The stock build a recovery is made on: the phone maker's full update
@@ -134,6 +149,13 @@ pub struct Wlan {
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
+    /// Whether the driver is brought up as the recovery starts rather than
+    /// when the pages ask for it, so that the chip's firmware has loaded by
+    /// then: it takes over twenty seconds on the Ace 5 Pro, which would
+    /// otherwise be waited through on the page. The chip runs from the
+    /// start, as it does in the phone's own system.
+    #[serde(default)]
+    pub warm_at_startup: bool,
 }
 
 /// A value written to a file, such as a switch in sysfs.
@@ -152,6 +174,13 @@ pub struct Write {
 pub struct FirmwarePartition {
     /// The partition's name, without the slot it is of.
     pub partition: String,
+    /// Processors the kernel starts before this partition is mounted, which
+    /// therefore ask the firmware loader for their images too early and stay
+    /// down when it has nothing to give them: their names as the remoteproc
+    /// devices carry them, such as `adsp`. Each that is not running is
+    /// started again once the partition is in reach.
+    #[serde(default)]
+    pub remoteprocs: Vec<String>,
 }
 
 /// A file a driver asks the firmware loader for, and where it is.
@@ -181,6 +210,37 @@ pub struct Firmware {
 pub struct Update {
     /// Where the questions are sent.
     pub server: String,
+    /// Whose updater the server speaks to, and so how the question is put.
+    #[serde(default)]
+    pub kind: UpdateKind,
+    /// The ColorOS generation the installed system is built from: 7 for
+    /// ColorOS 17. The server is told it with the question.
+    #[serde(default = "seventeen")]
+    pub rui: u32,
+    /// The region the question is put for: 1 China, 2 India, 3 Europe, 0
+    /// anywhere else. Only the Chinese server's key is in this build.
+    #[serde(default = "china")]
+    pub region: u32,
+}
+
+/// Whose updater the server speaks to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateKind {
+    /// Xiaomi's: a question sealed with a key both sides have.
+    #[default]
+    Miui,
+    /// OPPO's: a question sealed with a key of its own, sealed again under
+    /// the server's RSA key.
+    Coloros,
+}
+
+fn seventeen() -> u32 {
+    7
+}
+
+fn china() -> u32 {
+    1
 }
 
 /// What a backup takes in and leaves out beyond what every Android phone
@@ -239,6 +299,9 @@ pub struct Haptics {
     /// of some phones do, rather than in tenths of one.
     #[serde(default)]
     pub resonance_in_hertz: bool,
+    /// How the file says the frequency.
+    #[serde(default)]
+    pub resonance_unit: Resonance,
     pub strength: Strength,
     /// Whether the strength goes into the samples made, each made that
     /// share of itself and played at the driver's full magnitude, on
@@ -255,6 +318,22 @@ pub struct Haptics {
 pub struct Strength {
     pub lightest: f32,
     pub strongest: f32,
+}
+
+/// How a driver's file says the motor's resonant frequency: the same
+/// motor, and the maker's build of its driver writing the value one of
+/// these ways.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resonance {
+    /// In tenths of a hertz, as the 17 Ultra's driver writes it.
+    #[default]
+    TenthsOfHertz,
+    /// In whole hertz, as the Ace 5 Pro's writes it once it has calibrated.
+    Hertz,
+    /// As the period of one swing in microseconds, as that driver writes it
+    /// before it has calibrated at all, when its hertz file says 0.
+    Microseconds,
 }
 
 /// What the recovery's own logd, which keeps what programs log for
@@ -299,6 +378,12 @@ pub struct Names {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Device {
     pub codename: String,
+    /// The other names the phone's own builds give it, which its update
+    /// and wipe packages name it by: OPPO's builds say the model code,
+    /// such as `OP60EBL1`, where the phone is known by a codename of its
+    /// own, and an older build may say another name again.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     #[serde(default)]
     pub brand: String,
     #[serde(default)]
@@ -311,6 +396,14 @@ pub struct Device {
     /// System property that carries the vendor OS version.
     #[serde(default = "default_os_version_prop")]
     pub os_version_prop: String,
+}
+
+impl Device {
+    /// The names the phone answers to, its codename first: what a package
+    /// that is for it may call it, and what the pages call it.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.codename.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -512,10 +605,22 @@ fn default_module_sources() -> Vec<String> {
     vec!["vendor_boot".into(), "vendor_dlkm".into(), "vendor".into()]
 }
 
-/// The phone a device configuration is for, read on its own: the
+/// Only exact, model-specific identifiers are interchangeable on this port.
+pub const PLK110_NAMES: [&str; 3] = ["plk110", "PLK110", "OP60FFL1"];
+
+fn validate_names(code: &str, aliases: &[String]) -> Result<()> {
+    let plk = PLK110_NAMES.contains(&code);
+    for name in aliases {
+        ensure!(plk == PLK110_NAMES.contains(&name.as_str()), "unrelated alias {name:?} for {code}");
+    }
+    Ok(())
+}
+
+/// The names the phone a device configuration is for answers to, read on
+/// its own: the codename, and the names its own builds give it. The
 /// configuration a newer build of Skyward carries may hold what this build
 /// does not read.
-pub fn codename(text: &str) -> Result<String> {
+pub fn names(text: &str) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Named {
         device: NamedDevice,
@@ -523,9 +628,18 @@ pub fn codename(text: &str) -> Result<String> {
     #[derive(Deserialize)]
     struct NamedDevice {
         codename: String,
+        #[serde(default)]
+        aliases: Vec<String>,
     }
     let named: Named = toml::from_str(text).context("parse device config")?;
-    Ok(named.device.codename)
+    validate_names(&named.device.codename, &named.device.aliases)?;
+    Ok(std::iter::once(named.device.codename).chain(named.device.aliases).collect())
+}
+
+/// The phone a device configuration is for, by its codename, read on its
+/// own.
+pub fn codename(text: &str) -> Result<String> {
+    names(text).map(|mut names| names.remove(0))
 }
 
 impl DeviceConfig {
@@ -538,6 +652,15 @@ impl DeviceConfig {
 
     pub fn parse(text: &str) -> Result<Self> {
         let cfg: DeviceConfig = toml::from_str(text).context("parse device config")?;
+        validate_names(&cfg.device.codename, &cfg.device.aliases)?;
+        for name in &cfg.device.aliases {
+            // A package names the phones it is for with `|` between them,
+            // so a name of its own cannot hold one.
+            ensure!(
+                !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('|') && !name.contains('/'),
+                "[device] aliases: {name:?} is not a name a package may give the phone"
+            );
+        }
         for log in &cfg.wipe.logs {
             let path = Path::new(log);
             let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
@@ -552,9 +675,18 @@ impl DeviceConfig {
         if let Some(firmware) = &cfg.firmware {
             let name = &firmware.partition;
             ensure!(!name.is_empty() && !name.contains('/'), "[firmware] partition: {name} is not a partition's name");
+            for name in &firmware.remoteprocs {
+                ensure!(
+                    !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('/'),
+                    "[firmware] remoteprocs: {name:?} is not a processor's name"
+                );
+            }
         }
         for name in &cfg.partitions.mounted {
             ensure!(!name.is_empty() && !name.contains('/'), "[partitions] mounted: {name} is not a partition's name");
+        }
+        if let Some(name) = &cfg.recovery.supervisor {
+            ensure!(cfg.device.codename == "plk110" && name == "phoenix_recovery", "unsupported recovery supervisor");
         }
         for s in cfg.services.iter().filter(|s| s.oneshot) {
             let waits = s.ready_property.is_some() || s.ready_service.is_some() || s.ready_hardware_service.is_some();
@@ -783,7 +915,7 @@ mod tests {
             [Write { path: "/sys/class/touch/touch_dev/enable_touch_raw".into(), value: "0".into() }],
             "its controller reports positions itself"
         );
-        assert_eq!(cfg.firmware, Some(FirmwarePartition { partition: "modem".into() }));
+        assert_eq!(cfg.firmware, Some(FirmwarePartition { partition: "modem".into(), remoteprocs: Vec::new() }));
         assert_eq!(cfg.partitions.mounted, ["persist"], "the secure world keeps its own files there");
         let [post_boot] = &cfg.services[..] else { panic!("one program: those that use the phone's keys are read from the phone's own partitions") };
         assert_eq!(post_boot.path, "/vendor/bin/sh");
@@ -908,6 +1040,14 @@ mod tests {
         assert!(DeviceConfig::parse(&format!("{base}partition = \"modem\"\n")).is_ok());
         assert!(DeviceConfig::parse(&format!("{base}partition = \"by-name/modem\"\n")).is_err());
         assert!(DeviceConfig::parse(&format!("{base}partition = \"\"\n")).is_err());
+        let started = DeviceConfig::parse(&format!("{base}partition = \"modem\"\nremoteprocs = [\"adsp\"]\n")).unwrap();
+        assert_eq!(started.firmware.expect("the firmware partition").remoteprocs, ["adsp"]);
+        for bad in ["", "ad sp", "adsp/x"] {
+            assert!(
+                DeviceConfig::parse(&format!("{base}partition = \"modem\"\nremoteprocs = [\"{bad}\"]\n")).is_err(),
+                "{bad:?} is not a processor's name"
+            );
+        }
     }
 
     #[test]
@@ -949,7 +1089,21 @@ mod tests {
         let later = "[device]\ncodename = \"x\"\nab = \"no longer a switch\"\n[display]\nwidth = \"wide\"\n[aurora]\nnew = 1\n";
         assert!(DeviceConfig::parse(later).is_err());
         assert_eq!(codename(later).unwrap(), "x");
+        assert_eq!(names(later).unwrap(), ["x"], "no other name is given");
         assert!(codename("[display]\nwidth = 1440\n").is_err(), "a configuration that names no phone");
+    }
+
+    #[test]
+    fn a_phone_answers_to_its_codename_and_the_names_its_own_builds_give_it() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/plk110.toml")).unwrap();
+        assert_eq!(cfg.device.names().collect::<Vec<_>>(), ["plk110", "PLK110", "OP60FFL1"], "the codename first, then the model code and the name its recovery's build gives it");
+        assert_eq!(names(include_str!("../../../devices/plk110.toml")).unwrap(), ["plk110", "PLK110", "OP60FFL1"]);
+        assert_eq!(names("[device]\ncodename = \"y\"\naliases = [\"OP1\"]\n").unwrap(), ["y", "OP1"]);
+        let with = |name: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\naliases = [\"{name}\"]\n"));
+        assert!(with("OP60EBL1").is_ok());
+        for bad in ["", "OP 60", "OP|60", "OP/60"] {
+            assert!(with(bad).is_err(), "{bad:?} is not a name a package may give the phone");
+        }
     }
 
     #[test]
@@ -1022,6 +1176,30 @@ mod tests {
         let file = |file: &str| with(file).unwrap().wlan.unwrap().firmware.remove(0);
         assert!(!file("{ name = \"wlan/a.ini\", path = \"/vendor/etc/a.ini\" }").optional, "a phone has each file unless it is said it may not");
         assert!(file("{ name = \"wlan/mac.bin\", partition = \"persist\", path = \"kiwi/mac.bin\", optional = true }").optional);
+    }
+
+    #[test]
+    fn only_plk110_can_omit_its_stock_supervisor() {
+        let raw = include_str!("../../../devices/plk110.toml");
+        let cfg = DeviceConfig::parse(raw).unwrap();
+        assert_eq!(cfg.recovery.supervisor.as_deref(), Some("phoenix_recovery"));
+        assert_eq!(cfg.update.unwrap().kind, UpdateKind::Coloros);
+        assert!(DeviceConfig::parse(&raw.replace("phoenix_recovery", "adbd")).is_err());
+        assert!(DeviceConfig::parse(&raw.replace("plk110", "other")).is_err());
+        assert!(DeviceConfig::parse(&raw.replace("OP60FFL1", "ossi")).is_err());
+    }
+
+    #[test]
+    fn a_motors_frequency_is_read_the_way_its_driver_writes_it() {
+        let with = |body: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[haptics]\n{body}\n"));
+        let (resonance, strength) = ("resonance = \"/sys/class/qcom-haptics/lra_frequency_hz\"", "strength = { lightest = 0.25, strongest = 1.0 }");
+        let tenths = with(&format!("{resonance}\n{strength}")).unwrap().haptics.expect("a motor");
+        assert_eq!(tenths.resonance_unit, Resonance::TenthsOfHertz, "a driver that says nothing writes tenths");
+        for (unit, expected) in [("hertz", Resonance::Hertz), ("microseconds", Resonance::Microseconds)] {
+            let motor = with(&format!("{resonance}\nresonance_unit = \"{unit}\"\n{strength}")).unwrap().haptics.expect("a motor");
+            assert_eq!(motor.resonance_unit, expected);
+        }
+        assert!(with(&format!("{resonance}\nresonance_unit = \"beats\"\n{strength}")).is_err(), "a unit the drivers do not write");
     }
 
     #[test]

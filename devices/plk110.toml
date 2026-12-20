@@ -1,10 +1,20 @@
 [device]
 codename = "plk110"
+aliases = ["PLK110", "OP60FFL1"]
 brand = "OnePlus"
 model = "OnePlus 15"
 ab = true
 soc = { hans = "第五代骁龙®8至尊版移动平台", hant = "Snapdragon® 8 Elite Gen 5 行動平台", en = "Snapdragon® 8 Elite Gen 5 Mobile Platform" }
 os_version_prop = "ro.build.display.id"
+
+[recovery]
+supervisor = "phoenix_recovery"
+
+[update]
+kind = "coloros"
+server = "https://component-otapc-cn.allawntech.com/update/v3"
+rui = 7
+region = 1
 
 [display]
 width = 1272
@@ -121,6 +131,7 @@ probe = "http://conn1.oppomobile.com/generate_204"
 [haptics]
 resonance = "/sys/class/qcom-haptics/lra_frequency_hz"
 resonance_in_hertz = true
+resonance_unit = "hertz"
 strength = { lightest = 0.25, strongest = 0.75 }
 
 # The partitions a backup of the baseband and EFS takes: the baseband's

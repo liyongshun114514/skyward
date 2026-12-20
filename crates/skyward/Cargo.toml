@@ -41,6 +41,7 @@ evdev = "0.13.2"
 hex = { workspace = true }
 skyward-backup = { path = "../skyward-backup" }
 skyward-binder = { path = "../skyward-binder" }
+skyward-browser = { path = "../skyward-browser" }
 skyward-crypto = { path = "../skyward-crypto" }
 skyward-files = { path = "../skyward-files" }
 zip = { version = "8.6.0", default-features = false }
@@ -48,8 +49,9 @@ libc = { workspace = true }
 procfs = { version = "0.18.0", default-features = false }
 skyward-ui = { path = "../skyward-ui" }
 skyward-mtp = { path = "../skyward-mtp" }
+skyward-net = { path = "../skyward-net" }
 skyward-omapi = { path = "../skyward-omapi" }
 skyward-programs = { path = "../skyward-programs" }
+skyward-root = { path = "../skyward-root" }
 skyward-systems = { path = "../skyward-systems" }
-skyward-net = { path = "../skyward-net" }
 ureq = { version = "=3.5.0", default-features = false }

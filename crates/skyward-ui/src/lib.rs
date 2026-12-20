@@ -19,6 +19,7 @@ pub mod search;
 pub mod settings;
 pub mod splash;
 pub mod slots;
+pub mod shade;
 pub mod sprite;
 pub mod surface;
 pub mod term;

@@ -45,9 +45,13 @@ pub struct Update {
 }
 
 impl Update {
-    /// The version the package installs, as its build names it.
+    /// The version the package installs, as its maker names it: OPPO and
+    /// OnePlus give the name people know it by, where the build's own
+    /// incremental name is a string of hashes. A package that gives no
+    /// name of its own still shows that incremental name.
     pub fn version(&self) -> Option<&str> {
-        self.metadata.get("post-build-incremental")
+        let m = &self.metadata;
+        m.get("version_name_show").or_else(|| m.get("version_name")).or_else(|| m.get("post-build-incremental"))
     }
 
     /// Whether the system it installs needs all user data erased before it
@@ -121,12 +125,42 @@ fn text<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<String> {
     Ok(s)
 }
 
+/// The configured names against which install metadata is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneCheck {
+    /// The names the phone answers to: its codename, and the names its own
+    /// builds give it, which its packages name it by.
+    Named(Vec<String>),
+}
+
+impl PhoneCheck {
+    /// Whether `name` is one the phone answers to.
+    pub fn knows(&self, name: &str) -> bool {
+        match self {
+            PhoneCheck::Named(names) => skyward_config::PLK110_NAMES.contains(&name) && names.iter().any(|n| n == name),
+        }
+    }
+
+    /// Whether a package that names `devices`, `|`-separated as its
+    /// metadata writes them, is for this phone.
+    pub fn allows(&self, devices: &str) -> bool {
+        devices.split('|').any(|name| self.knows(name.trim()))
+    }
+
+    /// The names the phone is checked by, as a log or a message says them.
+    pub fn said(&self) -> String {
+        match self {
+            PhoneCheck::Named(names) => names.join(", "),
+        }
+    }
+}
+
 /// What the phone is, and the system installed on it now when its
 /// partitions could be read.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Phone {
-    /// ro.product.device
-    pub device: String,
+    /// What a package that says which phones it is for is checked against.
+    pub against: PhoneCheck,
     /// ro.serialno
     pub serial: String,
     pub installed: Option<Build>,
@@ -149,7 +183,7 @@ pub fn check(update: &Update, phone: &Phone) -> Result<(), Refusal> {
         return Err(Refusal::NotAb(kind.to_string()));
     }
     let devices = m.get("pre-device").unwrap_or_default();
-    if !listed(&phone.device, devices) {
+    if !phone.against.allows(devices) {
         return Err(Refusal::OtherDevice(devices.to_string()));
     }
     if let Some(serials) = m.get("serialno")
@@ -194,12 +228,12 @@ mod tests {
 ota-property-files=payload_metadata.bin:2365:94208,payload.bin:2365:7103041280,payload_properties.txt:7103043714:154,metadata:69:637,metadata.pb:773:1529
 ota-required-cache=0
 ota-type=AB
-post-build=Xiaomi/ishtar/ishtar:16/BP2A.250605.031.A3/OS3.0.306.0.WMACNXM:user/release-keys
+post-build=Xiaomi/plk110/plk110:16/BP2A.250605.031.A3/OS3.0.306.0.WMACNXM:user/release-keys
 post-build-incremental=OS3.0.306.0.WMACNXM
 post-sdk-level=36
 post-security-patch-level=2026-06-01
 post-timestamp=1781000000
-pre-device=ishtar
+pre-device=plk110
 ";
 
     const PROPERTIES_TEXT: &str = "\
@@ -211,7 +245,7 @@ METADATA_SIZE=1024
 
     fn phone() -> Phone {
         Phone {
-            device: "ishtar".into(),
+            against: PhoneCheck::Named(vec!["plk110".into()]),
             serial: "2674dc3e".into(),
             installed: Some(Build { timestamp: 1_778_243_655, security_patch: "2026-04-01".into() }),
         }
@@ -243,9 +277,9 @@ METADATA_SIZE=1024
 
     #[test]
     fn packages_for_other_phones_are_refused() {
-        let other = METADATA_TEXT.replace("pre-device=ishtar", "pre-device=nezha");
+        let other = METADATA_TEXT.replace("pre-device=plk110", "pre-device=nezha");
         assert_eq!(check(&update_with(&other, PROPERTIES_TEXT), &phone()), Err(Refusal::OtherDevice("nezha".into())));
-        let listed = METADATA_TEXT.replace("pre-device=ishtar", "pre-device=nezha|ishtar");
+        let listed = METADATA_TEXT.replace("pre-device=plk110", "pre-device=nezha|plk110");
         assert_eq!(check(&update_with(&listed, PROPERTIES_TEXT), &phone()), Ok(()));
         let serial = format!("{METADATA_TEXT}serialno=abc|def\n");
         assert_eq!(check(&update_with(&serial, PROPERTIES_TEXT), &phone()), Err(Refusal::OtherSerial));
@@ -256,9 +290,29 @@ METADATA_SIZE=1024
     }
 
     #[test]
+    fn a_phone_answers_to_the_names_its_own_builds_give_it() {
+        let named = Phone { against: PhoneCheck::Named(skyward_config::PLK110_NAMES.map(String::from).to_vec()), ..phone() };
+        for name in skyward_config::PLK110_NAMES {
+            let package = METADATA_TEXT.replace("pre-device=plk110", &format!("pre-device={name}"));
+            assert_eq!(check(&update_with(&package, PROPERTIES_TEXT), &named), Ok(()), "{name}");
+        }
+        let other = METADATA_TEXT.replace("pre-device=plk110", "pre-device=ossi");
+        assert_eq!(check(&update_with(&other, PROPERTIES_TEXT), &named), Err(Refusal::OtherDevice("ossi".into())));
+    }
+
+    #[test]
+    fn even_a_misconfigured_list_cannot_expand_the_model_set() {
+        for wrong in ["", "ossi", "plK110", "OP60FFL1x", "OP60EBL1", "sun", "*"] {
+            let check = PhoneCheck::Named(vec!["plk110".into(), wrong.into()]);
+            assert!(!check.knows(wrong));
+            assert!(!check.allows(wrong));
+        }
+    }
+
+    #[test]
     fn incremental_and_older_packages_are_refused() {
         let incremental = format!(
-            "{METADATA_TEXT}pre-build=Xiaomi/ishtar/ishtar:16/X/OS3.0.305.0.WMACNXM:user/release-keys\npre-build-incremental=OS3.0.305.0.WMACNXM\n"
+            "{METADATA_TEXT}pre-build=Xiaomi/plk110/plk110:16/X/OS3.0.305.0.WMACNXM:user/release-keys\npre-build-incremental=OS3.0.305.0.WMACNXM\n"
         );
         assert_eq!(check(&update_with(&incremental, PROPERTIES_TEXT), &phone()), Err(Refusal::Incremental));
         let older = METADATA_TEXT.replace("1781000000", "1770000000");
@@ -273,6 +327,22 @@ METADATA_SIZE=1024
         );
         let allowed = format!("{}spl-downgrade=yes\n", METADATA_TEXT.replace("2026-06-01", "2026-03-01"));
         assert_eq!(check(&update_with(&allowed, PROPERTIES_TEXT), &phone()), Ok(()));
+    }
+
+    #[test]
+    fn the_version_shown_is_the_one_the_maker_gives_it() {
+        // What OnePlus's full package for the Ace 5 Pro really says.
+        let base = "\
+ota-type=AB
+pre-device=OP60EBL1
+post-build=OnePlus/PKR110/OP60EBL1:17/AP3A.240617.008/V.33b0c14-cf643a-d39add:user/release-keys
+post-build-incremental=V.33b0c14-cf643a-d39add
+";
+        assert_eq!(update_with(base, PROPERTIES_TEXT).version(), Some("V.33b0c14-cf643a-d39add"), "with no name of its own, a package shows its incremental name");
+        let named = format!("{base}version_name=PKR110_17.0.0.101(CN01)\n");
+        assert_eq!(update_with(&named, PROPERTIES_TEXT).version(), Some("PKR110_17.0.0.101(CN01)"));
+        let shown = format!("{named}version_name_show=17.0.0.101\n");
+        assert_eq!(update_with(&shown, PROPERTIES_TEXT).version(), Some("17.0.0.101"), "the name meant to be shown comes first");
     }
 
     #[test]

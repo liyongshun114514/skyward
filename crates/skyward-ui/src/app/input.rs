@@ -62,7 +62,14 @@ impl App {
         // other finger only types.
         let leads = self.finger == Some(finger);
         let split = self.split_active();
-        let sidebar_w = if split {
+        // The control centre spans both panes, including the sidebar. Route
+        // its touches before converting physical coordinates to pane space.
+        let overlay = self.shade_shown() || matches!(self.drag, Drag::Shade { .. } | Drag::ShadeSlider(..))
+            || matches!(ev, Touch::Down(_, _, y) if self.finger.is_none() && y <= self.px_per_dp * SHADE_PULL_DP);
+        if overlay && !leads && self.finger.is_some() {
+            return Vec::new();
+        }
+        let sidebar_w = if split && !overlay {
             let sp = self.split.as_mut().expect("split active");
             let sw = sp.sidebar_w as f32;
             match ev {
@@ -101,7 +108,7 @@ impl App {
         } else {
             0.0
         };
-        let t = self.theme();
+        let t = if overlay { self.full_theme() } else { self.theme() };
         let m = t.m;
         let (slop, edge) = (m.dp(8.0), m.dp(20.0));
         let scroll = self.top().1;
@@ -119,7 +126,13 @@ impl App {
             Touch::Down(_, x, y) => {
                 self.tracker.clear();
                 self.tracker.add(now, y);
+                // The control centre takes the finger while it is up, and
+                // the status bar pulls it down when it is not.
                 self.field = None;
+                if overlay && self.shade_down(&t, x, y, now) {
+                    self.finger = Some(finger);
+                    return fx;
+                }
                 // Under a list open from a round button nothing answers: a
                 // finger on a choice of it presses that, and one anywhere
                 // else closes the list and does nothing more.
@@ -211,6 +224,14 @@ impl App {
                         self.trace(&t, x, y + scroll);
                         Drag::Pattern
                     }
+                    // The page the browser draws takes the finger itself, in
+                    // its own coordinates, from the first touch to the last.
+                    Some((Action::BrowserViewport, rect)) if at_edge.is_none() => {
+                        let full_h = rect.w * (FRAME_HEIGHT as f32 / FRAME_WIDTH as f32);
+                        let pt = map_viewport_point(rect, full_h, x, y + scroll);
+                        fx.push(Effect::Browser(BrowserCmd::TouchDown(pt.0, pt.1)));
+                        Drag::BrowserView { rect, last: pt }
+                    }
                     _ => {
                         if let Some(rect) = row {
                             self.row_press = Some(RowPress { rect, rise: now + ROW_PRESS_DELAY_MS, fall: None });
@@ -248,6 +269,7 @@ impl App {
                     self.tracker.add(now, y);
                     let (dx, dy) = (x - x0, y - y0);
                     self.drag = match at_edge {
+                        _ if overlay && (dx.abs() > slop || dy.abs() > slop) => Drag::Held,
                         Some(from_left) if dx.abs() > slop && dx.abs() > dy.abs() => {
                             self.dirty = true;
                             Drag::Edge { start: x0 + sidebar_w, from_left, armed: false, x: x + sidebar_w, cy: y0 - m.dp(CUE_LIFT_DP) }
@@ -296,6 +318,16 @@ impl App {
                     self.drag_by(last - y);
                     self.drag = Drag::Scroll { last: y };
                 }
+                Drag::Shade { start, level, scrim, last, moved, .. } => {
+                    self.tracker.add(now, y);
+                    self.shade_pull(&t, y, start, level);
+                    let moved = moved || (y - start).abs() > slop;
+                    self.drag = Drag::Shade { start, level, scrim, last: y, down: y > last, moved };
+                }
+                Drag::ShadeSlider(which, track) => {
+                    self.set_shade_level(which, (x - track.x) / track.w);
+                    self.drag = Drag::ShadeSlider(which, track);
+                }
                 Drag::Edge { start, from_left, armed, cy, .. } => {
                     let travel = if from_left { x - start } else { start - x };
                     let ready = travel > m.dp(BACK_SWIPE_DP);
@@ -320,6 +352,14 @@ impl App {
                 Drag::Pattern => {
                     self.trace(&t, x, y + scroll);
                     self.drag = Drag::Pattern;
+                }
+                Drag::BrowserView { rect, last } => {
+                    let full_h = rect.w * (FRAME_HEIGHT as f32 / FRAME_WIDTH as f32);
+                    let pt = map_viewport_point(rect, full_h, x, y + scroll);
+                    if pt != last {
+                        fx.push(Effect::Browser(BrowserCmd::TouchMove(pt.0, pt.1)));
+                    }
+                    self.drag = Drag::BrowserView { rect, last: pt };
                 }
                 Drag::History { last, carry, pitch } => {
                     self.tracker.add(now, y);
@@ -395,6 +435,9 @@ impl App {
                     }
                 }
                 Drag::Edge { armed: true, .. } => fx.extend(self.back(now)),
+                Drag::Shade { scrim, down, moved, level, .. } => self.shade_let_go(&t, now, scrim, down, moved, level),
+                Drag::ShadeSlider(Slider::Vibration, _) if self.state.vibrate => fx.push(Effect::Haptic),
+                Drag::ShadeSlider(..) => {}
                 Drag::Edge { start, from_left, x, cy, .. } => {
                     // Short of going back, the cue sinks back into the edge.
                     let travel = if from_left { x - start } else { start - x };
@@ -411,6 +454,7 @@ impl App {
                     }
                 }
                 Drag::Pattern => fx.extend(self.drawn(now)),
+                Drag::BrowserView { last, .. } => fx.push(Effect::Browser(BrowserCmd::TouchUp(last.0, last.1))),
                 // Let go, the strength slider taps the motor as strongly as
                 // it was left at.
                 Drag::Slider(Slider::Vibration, _) if self.state.vibrate => fx.push(Effect::Haptic),
@@ -570,7 +614,12 @@ impl App {
         match key {
             Key::Back => {
                 self.button = Some((key, Press::Spent));
-                self.act(Action::Back, at)
+                if self.shade_shown() {
+                    self.settle_shade(at, false);
+                    Vec::new()
+                } else {
+                    self.act(Action::Back, at)
+                }
             }
             Key::VolumeUp | Key::VolumeDown => {
                 let down = key == Key::VolumeDown;

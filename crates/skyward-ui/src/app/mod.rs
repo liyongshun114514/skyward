@@ -33,6 +33,7 @@ use skyward_net::saved::{Saved, SavedNetworks, SSID_MAX};
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Joined, Network, Power, Stage as Joining, Traffic, Wlan};
 use skyward_systems::{Other, Overview, Who};
+use skyward_root::{Module, Store};
 use skyward_vab::{BootSlots, Hold, Slot, SnapshotState, Standing};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -40,6 +41,7 @@ use std::collections::BTreeSet;
 mod act;
 mod backup;
 mod brightness;
+mod browser;
 mod decrypt;
 mod draw;
 mod editing;
@@ -50,6 +52,7 @@ mod input;
 mod install;
 mod keys;
 mod manager;
+mod modules;
 mod mount;
 mod nav;
 mod power;
@@ -57,6 +60,7 @@ mod prefs;
 mod reboot;
 mod relabel;
 mod scroll;
+mod shade;
 mod skyward;
 mod state;
 mod systems;
@@ -71,16 +75,19 @@ mod wlan;
 
 pub use backup::*;
 pub use brightness::*;
+pub use browser::*;
 pub use decrypt::*;
 pub use entry::*;
 pub use filesystem::*;
 pub use frame::*;
 pub use install::*;
 pub use manager::*;
+pub use modules::*;
 pub use mount::*;
 pub use prefs::*;
 pub use reboot::*;
 pub use relabel::*;
+pub use shade::*;
 pub use skyward::*;
 pub use state::*;
 pub use systems::*;
@@ -102,6 +109,11 @@ pub enum Screen {
     FactoryReset,
     /// Mounting and unmounting the slot's partitions.
     Mount,
+    /// The web: an address bar, the page the browser draws, and the keys
+    /// it is typed with.
+    Browser,
+    /// What the browser downloaded, and how far each download came.
+    BrowserDownloads,
     Install,
     /// A place's folders and the files in them that can be installed, to
     /// choose one.
@@ -140,6 +152,11 @@ pub enum Screen {
     /// be left: whether to save them first is the user's to choose.
     Unsaved,
     Terminal,
+    /// The root solution the installed system runs, and the modules it
+    /// serves from the data partition.
+    Modules,
+    /// Installing a module from a zip: what it will do, and how it goes.
+    ModuleInstall,
     /// Giving the data partition's files the SELinux labels the installed
     /// system's rules give them: what it does and a swipe to start, then
     /// how far it has come and how it ended.
@@ -262,6 +279,11 @@ pub enum Confirm {
     InstallSystem,
     /// Forget only the SSID for which the swipe was requested.
     ForgetNetwork,
+    /// Leave every module out of the next start, for a system a module
+    /// keeps from starting at all.
+    DisableModules,
+    /// Install the module from the zip the modules page holds.
+    InstallModule,
 }
 
 /// What a control does when touched.
@@ -286,6 +308,38 @@ pub enum Action {
     Slider(Slider),
     /// Mount or unmount the mount page's partition at this index.
     MountToggle(usize),
+    /// The browser's back and forward, its reload, its address bar, and the
+    /// keys a page is typed into it with.
+    BrowserBack,
+    BrowserForward,
+    BrowserReload,
+    BrowserEditUrl,
+    BrowserKeyboard,
+    /// Try the browser's runtime again, after it did not start.
+    BrowserRetry,
+    /// A touch on the page the browser draws, which is passed to it.
+    BrowserViewport,
+    /// Stop this download.
+    BrowserCancelDownload(u32),
+    /// Take the downloads that have ended off the list.
+    BrowserClearDownloads,
+    /// Open the folder the browser saves what it downloads into.
+    BrowserOpenDownloadsDir,
+    /// Serve the module at this place in the list at the next start, or
+    /// leave it out of it.
+    ModuleServed(usize),
+    /// Have the solution take the module at this place in the list away at
+    /// the next start, or keep it.
+    ModuleRemoved(usize),
+    /// Choose a zip in `place`, internal storage or the virtual SD card, to
+    /// install as a module.
+    ModuleFile(Place),
+    /// Run the module's own script once the zip has been unpacked, or not.
+    ModuleScript,
+    /// Stop installing the module from the zip.
+    StopModuleInstall,
+    /// Manually start or stop the temporary FTP server.
+    ToggleFtp,
     /// A swipe-to-confirm track; dragging the knob to the far end confirms.
     Confirm(Confirm),
     /// The pattern grid on the unlock page.
@@ -530,6 +584,14 @@ pub enum Effect {
     Adb(bool),
     /// Start receiving a package over USB.
     Sideload,
+    /// Start the browser: its runtime checked, downloaded and unpacked,
+    /// then its page brought up. What it tells comes as
+    /// [`App::browser_phase`] and its like.
+    StartBrowser,
+    /// Leave the browser, stopping it and the downloads it has under way.
+    StopBrowser,
+    /// What the browser is asked to do with the page it shows.
+    Browser(BrowserCmd),
     /// Start installing the file at this path from the top of a place,
     /// telling how it goes as [`Effect::Sideload`] does.
     InstallFile(Place, String),
@@ -674,7 +736,7 @@ pub enum Effect {
     Restore { place: Place, name: String, parts: [bool; 5] },
     /// Look for backups in the places that can be read, telling what is
     /// found with [`App::set_backups`].
-    FindBackups { storage: bool, usb: bool },
+    FindBackups { storage: bool, usb: bool, virtual_sd: bool },
     /// Delete the backup in the folder `name` of `place`, telling how it
     /// went with [`App::backup_deleted`].
     DeleteBackup { place: Place, name: String },
@@ -713,6 +775,29 @@ pub enum Effect {
     /// Merge the update that waits in the slot the phone runs from,
     /// telling how it goes with [`App::set_update`].
     Merge,
+    /// Read the root solution and the modules it serves, telling them with
+    /// [`App::set_modules`].
+    ReadModules,
+    /// Serve the module `id` at the next start, or leave it out of it,
+    /// telling how it went with [`App::set_modules`] or
+    /// [`App::modules_failed`].
+    SetModuleServed { id: String, served: bool },
+    /// Have the solution take the module `id` away at the next start, or
+    /// keep it, telling how it went as [`Effect::SetModuleServed`] does.
+    SetModuleRemoved { id: String, removed: bool },
+    /// Leave every module out of the next start, telling how it went as
+    /// [`Effect::SetModuleServed`] does.
+    DisableModules,
+    /// Unpack the module the zip at `path`, from the top of `place`, holds
+    /// and put it in place of one of the same id, running its own script
+    /// where `script` says so, telling how it goes with
+    /// [`App::module_unpacked`], [`App::module_said`] and
+    /// [`App::module_install_ended`].
+    InstallModule { place: Place, path: String, script: bool },
+    /// Stop installing the module under way, leaving nothing of it behind.
+    StopModuleInstall,
+    /// Manually start or stop the temporary FTP server.
+    ToggleFtp,
 }
 
 enum Drag {
@@ -726,6 +811,14 @@ enum Drag {
     /// counts until it lifts.
     Held,
     Scroll { last: f32 },
+    /// Pulling the control centre down from the top of the screen, or
+    /// pushing it back up: where the finger came down, how far the centre
+    /// had come then, whether the finger landed on the page under it, where
+    /// it last was, whether its last move was down, and whether it moved at
+    /// all.
+    Shade { start: f32, level: f32, scrim: bool, last: f32, down: bool, moved: bool },
+    /// Dragging one of the control centre's sliders along its track.
+    ShadeSlider(Slider, Rect),
     /// Swiping in from a screen edge, the finger now `x` across; the cue
     /// keeps to height `cy`, set by where the swipe began. Past the
     /// threshold, lifting goes back.
@@ -750,6 +843,9 @@ enum Drag {
     /// the cursor next moves on a character that way.
     Caret { field: widgets::TextBox, x: f32, past: Option<bool>, next: u64 },
     Pattern,
+    /// Dragging over the page the browser draws: the rectangle it fills,
+    /// and where the finger last was in the page's own coordinates.
+    BrowserView { rect: Rect, last: (i32, i32) },
     /// A finger that landed just after the panel lit; nothing it does
     /// counts until it lifts.
     Waking,
@@ -827,6 +923,9 @@ enum Press {
 }
 
 const TOAST_MS: u64 = 2000;
+/// How far down the top of the screen a finger lands to pull the control
+/// centre, in dp: the status bar.
+const SHADE_PULL_DP: f32 = 40.0;
 /// How long a text field's cursor shows and then hides, as the stock
 /// fields blink it.
 const BLINK_MS: u64 = 500;
@@ -1342,6 +1441,8 @@ pub struct App {
     pull: f32,
     /// The page springing back after being pulled or thrown past an end.
     bounce: Option<Spring>,
+    /// The control centre pulled down from the top of the screen.
+    shade: Shade,
     /// The back cue shrinking away after a swipe that did not go back:
     /// its edge, where it sits, and its depth.
     cue: Option<(bool, f32, Spring)>,
@@ -1426,6 +1527,15 @@ pub struct App {
 }
 
 impl App {
+    /// Where the file server is reached, or that it is not reachable yet.
+    pub fn set_ftp(&mut self, address: Option<String>) {
+        if self.state.file_server == address {
+            return;
+        }
+        self.state.file_server = address;
+        self.refresh();
+    }
+
     pub fn new(start: Screen, w: u32, h: u32, px_per_dp: f32) -> Self {
         let split = crate::theme::is_split(w, h, px_per_dp).then(|| split::Split::new(w, h, px_per_dp));
         let stack = if split.is_some() && start == Screen::Home {
@@ -1470,6 +1580,7 @@ impl App {
             glide: None,
             pull: 0.0,
             bounce: None,
+            shade: Shade::default(),
             cue: None,
             title: title_fade(hero),
             bar: bar_fade(hero),
@@ -1625,6 +1736,7 @@ impl App {
                 || self.bar.moving(now)
                 || self.morph.is_some()
                 || self.turn.is_some()
+                || self.shade.moving()
                 || self.row_press.is_some_and(|p| p.changing(now) || p.gone(now))
                 || self.glowing());
         // The content going dark or coming up, and the charging screen's
@@ -1692,6 +1804,7 @@ impl App {
     /// deadline goes away.
     pub fn tick(&mut self, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
+        self.tick_shade(now);
         // The key waiting for its partner in a screenshot, left alone long
         // enough, does what it does alone.
         if self.chord.is_some_and(|(_, at)| now >= at + CHORD_MS) {

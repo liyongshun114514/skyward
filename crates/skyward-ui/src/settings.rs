@@ -19,6 +19,7 @@ const PARTS: [&str; 5] = ["boot", "system", "data", "media", "modem"];
 /// Where a backup goes, by name.
 const STORAGE: &str = "storage";
 const USB_DRIVE: &str = "usb_drive";
+const VIRTUAL_SD: &str = "virtual_sd";
 /// The logs the page that exports them offers, and where they go, by name,
 /// in the order of the page.
 const LOGS: [&str; 4] = ["recovery", "kernel", "system", "last_start"];
@@ -154,6 +155,7 @@ impl Settings {
                 to: match state.backup_to {
                     Place::Storage => STORAGE,
                     Place::UsbDrive => USB_DRIVE,
+                    Place::VirtualSd => VIRTUAL_SD,
                 }
                 .to_string(),
                 compress: state.compress,
@@ -224,6 +226,7 @@ impl Settings {
         match self.backup.to.as_str() {
             STORAGE => state.backup_to = Place::Storage,
             USB_DRIVE => state.backup_to = Place::UsbDrive,
+            VIRTUAL_SD => state.backup_to = Place::VirtualSd,
             _ => {}
         }
         state.compress = self.backup.compress;
@@ -346,6 +349,18 @@ mod tests {
     /// Where a zone is in [`TIME_ZONES`], by its name in the tz database.
     fn zone(tz: &str) -> usize {
         listed(tz).expect("a zone listed")
+    }
+
+    #[test]
+    fn a_backup_kept_for_the_virtual_sd_card_is_read_back_as_that() {
+        let state = State { backup_to: Place::VirtualSd, ..State::default() };
+        let text = Settings::of(&state).text();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["backup"]["to"], "virtual_sd");
+        let kept = Settings::read(&text).unwrap();
+        let mut back = State::default();
+        kept.apply(&mut back);
+        assert_eq!(back.backup_to, Place::VirtualSd);
     }
 
     #[test]

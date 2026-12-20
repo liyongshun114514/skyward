@@ -7,6 +7,8 @@ use super::*;
 pub(super) fn sidebar_section(screen: Screen, of_restore: bool) -> Option<Screen> {
     match screen {
         Screen::About | Screen::Specs | Screen::License | Screen::FontLicense => Some(Screen::About),
+        Screen::Browser | Screen::BrowserDownloads => Some(Screen::Browser),
+        Screen::Modules | Screen::ModuleInstall => Some(Screen::Modules),
         Screen::Update => Some(Screen::Update),
         Screen::Slot => Some(Screen::Slot),
         Screen::Systems => Some(Screen::Systems),
@@ -569,6 +571,12 @@ impl App {
         }
         self.state.confirm = 0.0;
 
+        let target = if target == Screen::Modules && !self.state.modules_reachable() {
+            self.state.decrypt_after = Some(target);
+            Screen::Decrypt
+        } else {
+            target
+        };
         let prev_root = self.stack[1].0;
         if target == Screen::Search {
             if let Some(sp) = &mut self.split
@@ -596,6 +604,16 @@ mod tests {
     const TW: u32 = 2800;
     const TH: u32 = 1980;
     const TPPD: f32 = 2.25;
+
+    #[test]
+    fn sidebar_modules_wait_for_decryption() {
+        let mut app = App::new(Screen::Home, TW, TH, TPPD);
+        assert_eq!(app.open_from_sidebar(Screen::Modules, 0), vec![Effect::OpenData]);
+        assert_eq!(app.screen(), Screen::Decrypt);
+        app.data_waiting(None);
+        assert_eq!(app.screen(), Screen::Modules);
+        assert_eq!(app.sidebar_active(), Some(Screen::Modules));
+    }
 
     #[test]
     fn tablet_boots_into_home_and_about_split_view() {

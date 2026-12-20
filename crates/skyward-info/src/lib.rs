@@ -34,6 +34,8 @@ const SYS_BLOCK: &str = "/sys/class/block";
 pub struct DeviceInfo {
     pub model: String,
     pub codename: String,
+    /// Configured names only; stock recovery properties can be generic.
+    pub names: Vec<String>,
     pub soc: Option<skyward_config::Names>,
     pub cpu: Option<Cpu>,
     /// `MemTotal` in KiB.
@@ -68,6 +70,7 @@ impl DeviceInfo {
         DeviceInfo {
             model: cfg.device.model.clone(),
             codename: cfg.device.codename.clone(),
+            names: cfg.device.names().map(str::to_owned).collect(),
             soc: cfg.device.soc.clone(),
             cpu: None,
             ram_kib: None,
@@ -322,6 +325,7 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
             .find_map(|name| system.get(name))
             .unwrap_or_else(|| cfg.device.model.clone()),
         codename: cfg.device.codename.clone(),
+        names: cfg.device.names().map(str::to_owned).collect(),
         soc: cfg.device.soc.clone(),
         cpu: Some(cpu(Path::new(CPU))?),
         ram_kib: Some(mem_total(&read("/proc/meminfo")?)?),
@@ -466,9 +470,12 @@ pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
         let files: &[&str] = match base(m).as_str() {
             "system" => &["system/build.prop"],
             "vendor" => &["default.prop", "build.prop"],
-            // OnePlus's own partitions keep theirs at the top.
-            other if other.starts_with("my_") => &["build.prop"],
-            _ => &["etc/build.prop"],
+            // A partition keeps its properties at its root, where init reads
+            // them, and some keep a copy under etc as well: OPPO's
+            // my_manifest holds the phone's own build id at its root, and
+            // Xiaomi's product holds its version under etc. Where a phone
+            // keeps both, the root's says what init read last.
+            _ => &["etc/build.prop", "build.prop"],
         };
         for f in files {
             let path = m.mount_point.join(f);
@@ -671,6 +678,7 @@ mod tests {
         let info = DeviceInfo {
             model: "Xiaomi 13 Ultra".into(),
             codename: "ishtar".into(),
+            names: vec!["ishtar".into()],
             soc: None,
             cpu: Some(Cpu { cores: 8, max_khz: Some(3_187_200) }),
             ram_kib: Some(15_472_464),

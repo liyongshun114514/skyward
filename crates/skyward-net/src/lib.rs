@@ -1,6 +1,8 @@
+pub mod coloros;
 pub mod dhcp;
 pub mod dns;
 pub mod download;
+pub mod ftp;
 pub mod github;
 pub mod http;
 #[cfg(target_os = "android")]

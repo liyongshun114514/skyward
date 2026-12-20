@@ -6,6 +6,10 @@ use super::*;
 /// Where the USB drive plugged in is shown.
 pub const USB_DRIVE: &str = "/mnt/usb";
 
+/// Where the virtual SD card the multi-system toolbox keeps shows while the
+/// recovery runs, on the phones that have its partition.
+pub const VIRTUAL_SD: &str = "/rannkiSD";
+
 /// What a USB drive plugged in that cannot be read is said to be, and what
 /// is asked for while none is plugged in.
 pub const USB_DRIVE_UNREADABLE: Text = texts::usb_drive::UNREADABLE;
@@ -20,6 +24,10 @@ pub enum Place {
     /// A USB drive plugged into the port, which the runtime shows read
     /// only.
     UsbDrive,
+    /// The virtual SD card of the multi-system toolbox, which both systems
+    /// and the recovery read and write; offered only on the phones that
+    /// have its partition, while the runtime has it mounted.
+    VirtualSd,
 }
 
 /// The USB drive plugged in, as the runtime found it.

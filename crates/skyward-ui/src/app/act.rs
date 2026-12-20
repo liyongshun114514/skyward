@@ -8,6 +8,24 @@ impl App {
         let l = self.state.lang;
         match action {
             Action::Open(s) => {
+                // A place opened from its own page chooses a package; the
+                // modules page opens one for a module itself.
+                if matches!(s, Screen::Choose(_)) {
+                    self.state.choosing = Wanted::Package;
+                }
+                // The modules are read from the data partition, so while it
+                // is closed the page that opens it stands in, and the
+                // modules open once it has.
+                if s == Screen::Modules && !self.state.modules_reachable() {
+                    self.state.decrypt_after = Some(Screen::Modules);
+                    self.open(Screen::Decrypt);
+                    return self.arrive_at(Screen::Decrypt);
+                }
+                // Opened by its own row, the partition's page opens the
+                // partition and nothing else.
+                if s == Screen::Decrypt {
+                    self.state.decrypt_after = None;
+                }
                 if s == Screen::Search && self.screen() == Screen::Home && !self.split_active() {
                     // The bar moves up from where it stands unfolded: a
                     // page easing there for the keys gets there at once.
@@ -23,6 +41,9 @@ impl App {
             }
             Action::OpenData => return self.open_data(),
             Action::Skip => {
+                if self.screen() == Screen::Decrypt {
+                    self.state.decrypt_after = None;
+                }
                 if self.stack.len() > self.min_stack() {
                     self.leave(true);
                     self.stack.pop();
@@ -103,6 +124,47 @@ impl App {
                 let row = &self.state.mounts.as_ref().expect("a partition toggled is one the page lists")[i];
                 let base = row.base.clone();
                 return vec![if row.mounted { Effect::Unmount(base) } else { Effect::Mount(base) }];
+            }
+            // The switch moves at once; the runtime then tells how the
+            // solution took to it, and the page is read again.
+            Action::ModuleServed(i) => {
+                let Some(module) = self.module_mut(i) else { return Vec::new() };
+                module.disabled.toggle();
+                let (id, served) = (module.id.clone(), !module.disabled);
+                self.refresh();
+                return vec![Effect::SetModuleServed { id, served }];
+            }
+            Action::ModuleRemoved(i) => {
+                let Some(module) = self.module_mut(i) else { return Vec::new() };
+                module.removing.toggle();
+                let (id, removed) = (module.id.clone(), module.removing);
+                self.refresh();
+                return vec![Effect::SetModuleRemoved { id, removed }];
+            }
+            // A zip is chosen in internal storage or on the virtual SD card,
+            // as a package is on the install page, and installed as a module
+            // rather than a package. Internal storage waits on the owner's
+            // screen lock: the decrypt page opens it first.
+            Action::ModuleFile(Place::Storage) if !self.state.data.storage_open() => return self.act(Action::Open(Screen::Decrypt), now),
+            Action::ModuleFile(place) if !self.state.place_open(place) => {}
+            Action::ModuleFile(place) => {
+                self.state.choosing = Wanted::Module;
+                self.open(Screen::Choose(place));
+                return self.arrive_at(Screen::Choose(place));
+            }
+            Action::ToggleFtp => return vec![Effect::ToggleFtp],
+            Action::ModuleScript => {
+                if let Some(job) = self.state.module_job.as_mut().filter(|job| job.stage == ModuleStage::Ready) {
+                    job.script.toggle();
+                    self.refresh();
+                }
+            }
+            Action::StopModuleInstall => {
+                if let Some(job) = self.state.module_job.as_mut().filter(|job| job.stage.running() && !job.stopping) {
+                    job.stopping = true;
+                    self.refresh();
+                    return vec![Effect::StopModuleInstall];
+                }
             }
             Action::RebootTarget(i) => {
                 self.state.reboot = i;
@@ -397,6 +459,7 @@ impl App {
             // A key let go once the screen lock takes nothing types nothing.
             Action::Type(_) if self.screen() == Screen::Decrypt && !self.lock_takes() => {}
             Action::Type(cap) if self.screen() == Screen::Terminal => return self.term_typed(cap),
+            Action::Type(cap) if self.screen() == Screen::Browser => return self.browser_typed(cap),
             Action::Type(cap) if self.screen() == Screen::Editor => self.edit_typed(cap),
             Action::Type(cap) => return self.type_key(cap, now),
             Action::Edit(part) => self.edit_part(part, now),
@@ -460,7 +523,15 @@ impl App {
                         self.state.folder_mut(screen).leave(scroll);
                         return vec![Effect::ReadPlace(place, path)];
                     }
-                    FileKind::File | FileKind::Link { folder: false, .. } => return self.install_file(place, path, entry.size, now),
+                    FileKind::File | FileKind::Link { folder: false, .. } => {
+                        return match self.state.choosing {
+                            Wanted::Package => self.install_file(place, path, entry.size, now),
+                            Wanted::Module => {
+                                self.module_chosen(place, path, entry.name.clone());
+                                Vec::new()
+                            }
+                        };
+                    }
                     FileKind::Special => unreachable!("a place lists no special files"),
                 }
             }
@@ -666,6 +737,56 @@ impl App {
                     return vec![Effect::StopSkywardUpdate];
                 }
             }
+            Action::BrowserBack => return vec![Effect::Browser(BrowserCmd::Back)],
+            Action::BrowserForward => return vec![Effect::Browser(BrowserCmd::Forward)],
+            Action::BrowserReload => {
+                let loading = self.state.browser.progress > 0 && self.state.browser.progress < 100;
+                return vec![Effect::Browser(if loading { BrowserCmd::Stop } else { BrowserCmd::Reload })];
+            }
+            Action::BrowserEditUrl => {
+                let b = &mut self.state.browser;
+                b.editing_url = !b.editing_url;
+                if b.editing_url {
+                    b.web_keyboard = false;
+                    b.url_draft = b.url.clone();
+                    self.state.layer = Layer::Letters;
+                }
+                self.refresh();
+            }
+            Action::BrowserKeyboard => {
+                let b = &mut self.state.browser;
+                b.web_keyboard = !b.web_keyboard;
+                if b.web_keyboard {
+                    b.editing_url = false;
+                    self.state.layer = Layer::Letters;
+                }
+                self.refresh();
+            }
+            Action::BrowserRetry => {
+                self.state.browser.reset_session();
+                self.state.browser.phase = BrowserPhase::Checking;
+                self.refresh();
+                return vec![Effect::StartBrowser];
+            }
+            Action::BrowserCancelDownload(id) => {
+                return vec![Effect::Browser(BrowserCmd::CancelDownload(id))];
+            }
+            Action::BrowserClearDownloads => {
+                self.state.browser.downloads.retain(|d| matches!(d.status, BrowserDownloadStatus::Downloading));
+                self.refresh();
+            }
+            Action::BrowserOpenDownloadsDir => {
+                let target = if self.state.data.storage_open() {
+                    self.state.files = Folder::new("/sdcard/Download/Skyward");
+                    Screen::Files
+                } else {
+                    Screen::Decrypt
+                };
+                self.open(target);
+                return self.arrive_at(target);
+            }
+            // The page itself takes the finger, in the touch handling.
+            Action::BrowserViewport => {}
             Action::Unavailable(text) => self.say(text, now),
         }
         Vec::new()
@@ -890,6 +1011,7 @@ impl App {
                         (Place::Storage, _) => DECRYPT_FIRST,
                         (Place::UsbDrive, Some(UsbDrive::Unreadable(_))) => USB_DRIVE_UNREADABLE,
                         (Place::UsbDrive, _) => USB_DRIVE_WANTED,
+                        (Place::VirtualSd, _) => texts::place::VIRTUAL_SD_MISSING,
                     })
                 };
                 let (name, note) = (s.backup_name.clone(), s.backup_note.clone());
@@ -1006,6 +1128,24 @@ impl App {
                     self.refresh();
                 }
             }
+            // Every switch on the page moves at once, and the runtime then
+            // leaves them all out of the next start and reads them again.
+            Confirm::DisableModules => {
+                let Some(rows) = self.state.modules.as_mut().and_then(|read| read.as_mut().ok()) else { return fx };
+                for module in &mut rows.modules {
+                    module.disabled = true;
+                }
+                self.refresh();
+                fx.push(Effect::DisableModules);
+            }
+            // The zip chosen is unpacked, and the page follows it from the
+            // first file on.
+            Confirm::InstallModule => {
+                if let Some(job) = self.state.module_job.as_ref().filter(|job| job.stage == ModuleStage::Ready) {
+                    fx.push(Effect::InstallModule { place: job.place, path: job.path.clone(), script: job.script });
+                    self.module_install_started();
+                }
+            }
         }
         fx
     }
@@ -1015,6 +1155,20 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::testing::*;
+
+    #[test]
+    fn ftp_is_manual_and_session_only() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Advanced, &f, &i);
+        assert!(app.state.file_server.is_none());
+        assert_eq!(tap(&mut app, &f, &i, Action::ToggleFtp), vec![Effect::ToggleFtp]);
+        assert!(app.state.file_server.is_none());
+        app.set_ftp(Some("ftp://192.0.2.1:2121 · skyward / temporary-code".into()));
+        assert!(!crate::settings::Settings::of(&app.state).text().contains("temporary-code"));
+        assert_eq!(tap(&mut app, &f, &i, Action::ToggleFtp), vec![Effect::ToggleFtp]);
+        app.set_ftp(None);
+        assert!(app.state.file_server.is_none());
+    }
 
     #[test]
     fn search_finds_by_pinyin_typed_on_its_own_keyboard() {

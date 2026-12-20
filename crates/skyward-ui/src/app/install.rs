@@ -617,6 +617,28 @@ mod tests {
     }
 
     #[test]
+    fn the_virtual_sd_card_is_offered_once_it_is_mounted_and_its_zips_install() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Install, &f, &i);
+        app.data_waiting(None);
+        app.refresh();
+        let offered = |app: &mut App| app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Open(Screen::Choose(Place::VirtualSd)));
+        assert!(!offered(&mut app), "a phone whose card is not mounted is offered no card");
+        app.state.virtual_sd = true;
+        app.refresh();
+        assert!(offered(&mut app), "a mounted card is a place beside the others");
+        let places: Vec<Place> = app.frame(&f, &i).hits.iter().filter_map(|h| match h.action {
+            Action::Open(Screen::Choose(place)) => Some(place),
+            _ => None,
+        }).collect();
+        assert_eq!(places, [Place::Storage, Place::VirtualSd, Place::UsbDrive], "internal storage, the shared card, then a drive");
+        assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Choose(Place::VirtualSd))), vec![Effect::ReadPlace(Place::VirtualSd, String::new())]);
+        app.set_place(Place::VirtualSd, String::new(), Ok(vec![entry("rom.zip", FileKind::File)]), LISTED);
+        assert_eq!(tap(&mut app, &f, &i, Action::ChooseEntry(0)), vec![Effect::InstallFile(Place::VirtualSd, "rom.zip".into())]);
+        assert_eq!(app.state.source, Source::File(Place::VirtualSd));
+    }
+
+    #[test]
     fn an_update_that_erases_all_user_data_waits_to_be_agreed_to() {
         let (f, i) = (fonts(), info());
         let mut app = sideloading(&f, &i);
