@@ -3062,7 +3062,7 @@ impl Pages<'_> {
             Effect::StartBrowser => {
                 self.browser = None;
                 let data_open = self.app.state.data.storage_open();
-                match browser::Worker::start(data_open, self.servers.clone()) {
+                match crate::module_folders(self.cfg).and_then(|dirs| browser::Worker::start(data_open, self.servers.clone(), dirs)) {
                     Ok(w) => self.browser = Some(w),
                     Err(e) => self.app.browser_failed(format!("{e:#}")),
                 }

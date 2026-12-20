@@ -40,7 +40,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(data_open: bool, servers: Servers) -> Result<Self> {
+    pub fn start(data_open: bool, servers: Servers, dirs: Vec<PathBuf>) -> Result<Self> {
         let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if efd < 0 {
             return Err(std::io::Error::last_os_error()).context("create browser command eventfd");
@@ -56,11 +56,36 @@ impl Worker {
 
         let worker = worker::Worker::start("browser", move |tell| {
             let work_dir = Path::new(skyward_sys::RUN).join("browser");
-            if let Err(err) = run_worker(data_open, &work_dir, servers, &stop_bg, &tell, wake_rd, rx, &pool_bg) && !stop_bg.load(Ordering::Relaxed) {
-                // Why the browser did not come up goes to the kernel log as
-                // well: the screen shows as much as fits, and the worker's
-                // own words are longer than that.
-                let _ = skyward_sys::kmsg(&format!("the browser did not come up: {err:#}"));
+            use skyward_browser::gpu::{NODE, ensure_ready};
+            use std::os::unix::fs::FileTypeExt;
+            let gpu = ensure_ready(
+                || match std::fs::metadata(NODE) {
+                    Ok(m) => { anyhow::ensure!(m.file_type().is_char_device(), "{NODE} is not a GPU device"); Ok(true) }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(e).context(NODE),
+                },
+                || {
+                    if Path::new("/sys/module/msm_kgsl").is_dir() { return Ok(()); }
+                    let firmware = std::fs::read_dir("/vendor/firmware").into_iter().flatten().flatten()
+                        .filter(|e| e.file_name().to_string_lossy().starts_with("gen8")).count();
+                    crate::bootlog::line(format!("browser GPU: loading msm_kgsl; {firmware} gen8 firmware files"));
+                    let loaded = skyward_modules::load(&dirs, &["msm_kgsl".into()])?;
+                    crate::bootlog::line(format!("browser GPU: {} driver and dependency entries", loaded.len()));
+                    Ok(())
+                },
+                || stop_bg.load(Ordering::Relaxed), std::thread::sleep,
+            );
+            let result = gpu.and_then(|()| {
+                crate::bootlog::line("browser GPU: /dev/kgsl-3d0 ready");
+                run_worker(data_open, &work_dir, servers, &stop_bg, &tell, wake_rd, rx, &pool_bg)
+            });
+            if let Err(err) = result && !stop_bg.load(Ordering::Relaxed) {
+                let detail = format!("{err:#}");
+                let _ = skyward_sys::kmsg(&format!("the browser did not come up: {detail}"));
+                // Keep only graphics diagnostics in persistent storage, not browsing data.
+                let flags = ["KGSL", "msm_kgsl", "ZINK", "VK_ERROR_INITIALIZATION_FAILED", "EGL_NOT_INITIALIZED", "GPU", "linker"];
+                let tags = flags.into_iter().filter(|s| detail.contains(s)).collect::<Vec<_>>();
+                crate::bootlog::line(format!("browser stopped; graphics diagnostics: {tags:?}"));
                 tell.tell(Event::Failed(format!("{err:#}")));
             }
         })?;

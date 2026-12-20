@@ -529,7 +529,10 @@ fn child_exec(mounts: &ChildMounts, memfd: RawFd, sock: RawFd, stderr_wr: RawFd)
             fail_child(b"bind resolv.conf failed\n", 94);
         }
         for (src, dst) in &mounts.dev_binds {
-            let _ = libc::mount(src.as_ptr(), dst.as_ptr(), ptr::null(), libc::MS_BIND, ptr::null());
+            let rc = libc::mount(src.as_ptr(), dst.as_ptr(), ptr::null(), libc::MS_BIND, ptr::null());
+            if rc != 0 && *src == c"/dev/kgsl-3d0" {
+                fail_child(b"KGSL: cannot bind /dev/kgsl-3d0 in browser sandbox\n", 102);
+            }
         }
         // The heap's own node goes in beside the folder that holds it, which
         // the loop above bound as a whole; where the kernel has no heap the

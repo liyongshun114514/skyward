@@ -4494,9 +4494,10 @@ pub fn browser(cx: &Ctx) -> Frame {
             }
         }
         BrowserPhase::Failed(why) => {
-            let y = widgets::progress_card(&mut c, t, f, view_y + m.dp(24.0), l.pick(texts::browser::FAILED), why, None);
+            let y = widgets::paragraph(&mut c, t, f, view_y + m.dp(12.0), l.pick(texts::browser::FAILED));
             let btn = widgets::button(&mut c, t, f, y + m.dp(16.0), l.pick(texts::common::TRY_AGAIN));
             out.push(Hit { rect: btn, action: Action::BrowserRetry });
+            widgets::paragraph(&mut c, t, f, y + m.dp(80.0), why);
         }
         phase => {
             let (detail, frac) = match phase {
