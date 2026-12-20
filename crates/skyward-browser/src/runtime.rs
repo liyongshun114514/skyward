@@ -227,8 +227,14 @@ pub fn prepare_runtime(
 
     let spec = manifest.spec();
     if let Some(rootfs) = cached_rootfs_path(work_dir, Some(&spec)) {
+        #[cfg(unix)]
+        if crate::cache::valid(&rootfs, stop).unwrap_or(false) {
+            return Ok(rootfs);
+        }
+        #[cfg(not(unix))]
         return Ok(rootfs);
     }
+    ensure!(!stop.load(Ordering::Relaxed), "cancelled");
 
     let already_valid = cached_runtime_valid(&xz_path, &spec, stop)?;
     if !already_valid {

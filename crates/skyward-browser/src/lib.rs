@@ -5,3 +5,5 @@ pub mod runtime;
 #[cfg(target_os = "android")]
 pub mod sandbox;
 pub mod gpu;
+#[cfg(unix)]
+mod cache;

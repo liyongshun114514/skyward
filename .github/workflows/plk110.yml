@@ -38,9 +38,9 @@ jobs:
           cp tools/plk110-lz4.py .plk-tools/lz4 && chmod +x .plk-tools/lz4
           export PLK_LZ4=$(command -v lz4)
           export PATH="$PWD/.plk-tools:$PATH"
-          xz -9 -c resources/fonts/MiSansVF.ttf > full.xz
           name="skyward-v${SKYWARD_BUILD_VERSION}-plk110-OOS17"
-          target/release/skyward-pack recovery --stock stock.img --binary target/aarch64-linux-android/release/skyward --system-init target/system-init/aarch64-linux-android/release/system-init --config devices/plk110.toml --font full.xz --mono resources/fonts/KirkMono-Regular.ttf --mono-license resources/fonts/KirkMono-OFL.txt --omit-oplus-ui --out "dist/$name.img"
+          target/release/skyward-pack recovery --stock stock.img --binary target/aarch64-linux-android/release/skyward --system-init target/system-init/aarch64-linux-android/release/system-init --config devices/plk110.toml --font resources/fonts/MiSansVF.ttf --mono resources/fonts/KirkMono-Regular.ttf --mono-license resources/fonts/KirkMono-OFL.txt --omit-oplus-ui --out "dist/$name.img"
+          target/release/skyward-pack cat "dist/$name.img" skyward/MiSansVF.ttf | cmp - resources/fonts/MiSansVF.ttf
           target/release/skyward-pack cat "dist/$name.img" system/bin/recovery | cmp - target/aarch64-linux-android/release/skyward
           cd dist && zip "$name.zip" "$name.img" && sha256sum *.img *.zip > SHA256SUMS
       - uses: actions/upload-artifact@v4

@@ -149,7 +149,28 @@ fn run_worker(
         (None, None, None)
     };
 
-    let rootfs = runtime::prepare_runtime(cache_path.as_deref(), work_dir, servers.clone(), stop, &mut |stage| {
+    // Only the verified runtime persists. The jail and DNS state are per boot.
+    static PREPARE: Mutex<()> = Mutex::new(());
+    let guard = PREPARE.lock().unwrap_or_else(|held| held.into_inner());
+    std::fs::create_dir_all(work_dir)?;
+    let persistent = Path::new("/data/skyward/browser/runtime-v1");
+    let private = || -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for dir in ["/data/skyward", "/data/skyward/browser", "/data/skyward/browser/runtime-v1"] {
+            if let Err(e) = std::fs::create_dir(dir) && e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e.into()); }
+            let m = std::fs::symlink_metadata(dir)?;
+            anyhow::ensure!(m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0, "unsafe browser cache");
+        }
+        std::fs::set_permissions(persistent, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    };
+    let store = if data_open && private().is_ok() { persistent } else { work_dir };
+    let start = std::time::Instant::now();
+    let mut unpacked = false;
+    let mut downloaded = false;
+    let rootfs = runtime::prepare_runtime(cache_path.as_deref(), store, servers.clone(), stop, &mut |stage| {
+        unpacked |= matches!(stage, PrepareStage::Unpacking { .. });
+        downloaded |= matches!(stage, PrepareStage::Downloading { .. });
         let phase = match stage {
             PrepareStage::CheckingCache => skyward_ui::app::BrowserPhase::Checking,
             PrepareStage::Downloading { done, total } => skyward_ui::app::BrowserPhase::Downloading { done, total },
@@ -171,6 +192,8 @@ fn run_worker(
         profile_dir,
         dns_servers,
     })?;
+    drop(guard);
+    crate::bootlog::line(format!("browser runtime: persistent={} downloaded={downloaded} unpacked={unpacked} ready in {} ms", store == persistent, start.elapsed().as_millis()));
     session.send(&Message::with_text(Kind::Open, DEFAULT_HOME_URL)?)?;
 
     let mut fds = [

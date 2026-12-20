@@ -540,8 +540,10 @@ fn child_exec(mounts: &ChildMounts, memfd: RawFd, sock: RawFd, stderr_wr: RawFd)
         if let (Some(src), Some(dst)) = (&mounts.dma_heap_src, &mounts.jail_dma_heap) {
             let _ = libc::mount(src.as_ptr(), dst.as_ptr(), ptr::null(), libc::MS_BIND, ptr::null());
         }
-        if let Some((src, dst)) = &mounts.font_bind {
-            let _ = libc::mount(src.as_ptr(), dst.as_ptr(), ptr::null(), libc::MS_BIND, ptr::null());
+        if let Some((src, dst)) = &mounts.font_bind
+            && libc::mount(src.as_ptr(), dst.as_ptr(), ptr::null(), libc::MS_BIND, ptr::null()) != 0
+        {
+            fail_child(b"browser: cannot bind MiSansVF.ttf\n", 103);
         }
 
         if libc::mount(ptr::null(), mounts.jail.as_ptr(), ptr::null(), libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY, ptr::null()) != 0 {
